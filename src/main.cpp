@@ -1,5 +1,6 @@
 #include "network.h"
 #include "maintenance.h"
+#include "version.h"
 #include <shellapi.h>
 #include <iphlpapi.h>
 #include <atomic>
@@ -7,6 +8,7 @@
 
 namespace {
 constexpr wchar_t kTitle[] = L"LinkSteady";
+constexpr wchar_t kEnrollmentTitle[] = L"LinkSteady " LINKSTEADY_VERSION_W;
 constexpr wchar_t kClass[] = L"LinkSteady.TrayWindow";
 constexpr UINT kIconId = 1;
 constexpr UINT kTray = WM_APP + 1, kNetwork = WM_APP + 2, kChecked = WM_APP + 3, kRepaired = WM_APP + 4;
@@ -69,8 +71,8 @@ void AddIcon(HWND window) {
     UpdateTip();
 }
 
-void Inform(HWND window, const wchar_t* message, UINT icon = MB_ICONINFORMATION) {
-    MessageBoxW(window, message, kTitle, MB_OK | icon);
+void Inform(HWND window, const wchar_t* message, UINT icon = MB_ICONINFORMATION, const wchar_t* title = kTitle) {
+    MessageBoxW(window, message, title, MB_OK | icon);
 }
 
 void CALLBACK RepairComplete(void* context, BOOLEAN) {
@@ -121,9 +123,9 @@ void ToggleAutoRepair(HWND window) {
           L"The scheduled task can restore Disabled to Normal for the Internet TCP profile when Windows policy allows it. "
           L"It keeps running after you exit LinkSteady. Turn it off here before removing the app.\n\n"
           L"Enabling it requires administrator approval."
-        : L"Remove LinkSteady's automatic TCP repair task from this PC?\n\n"
+        : L"Remove \\LinkSteady-AutoRepair from Task Scheduler on this PC?\n\n"
           L"A check already running may finish. Removing the task requires administrator approval.";
-    if (MessageBoxW(window, message, kTitle, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES)
+    if (MessageBoxW(window, message, kEnrollmentTitle, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES)
         StartOperation(window, enable ? RepairOperation::Enable : RepairOperation::Disable);
 }
 
@@ -141,29 +143,30 @@ void FinishRepair(HWND window) {
     CloseHandle(state.repairProcess);
     state.repairWait = state.repairProcess = nullptr;
     if (state.repairOperation != RepairOperation::Manual) {
-        const auto observed = ReadAutoRepair();
+        const auto report = ObserveAutoRepair();
+        const auto observed = report.state;
         if (VerifiedAutoRepairChange(state.repairOperation, code, observed)) {
             Inform(window, state.repairOperation == RepairOperation::Enable
                 ? L"Automatic TCP repair is enabled for this PC."
-                : L"The automatic TCP repair task was removed.");
-        } else if (observed == SettingState::Foreign || code == 30) {
-            Inform(window, L"Task Scheduler reports a name conflict. Check LinkSteady-AutoRepair in Task Scheduler.", MB_ICONWARNING);
-        } else if (state.repairOperation == RepairOperation::Disable && code == 33) {
-            Inform(window, L"Task Scheduler rejected the delete request. Check LinkSteady-AutoRepair in Task Scheduler.",
-                   MB_ICONWARNING);
-        } else if (state.repairOperation == RepairOperation::Disable && observed == SettingState::On) {
-            Inform(window, L"The automatic TCP repair task is still enabled. Try again or check LinkSteady-AutoRepair in Task Scheduler.",
-                   MB_ICONWARNING);
-        } else if (state.repairOperation == RepairOperation::Disable && observed == SettingState::Disabled) {
-            Inform(window, L"The automatic TCP repair task is disabled but still registered. Try removing it again.",
-                   MB_ICONWARNING);
-        } else if (state.repairOperation == RepairOperation::Disable && code == 34) {
-            Inform(window, L"Task Scheduler still reported the task after the delete request. Check LinkSteady-AutoRepair in Task Scheduler.",
-                   MB_ICONWARNING);
-        } else {
-            Inform(window, L"LinkSteady could not verify the requested change. Check LinkSteady-AutoRepair in Task Scheduler.",
-                   MB_ICONWARNING);
+                : L"Task Scheduler confirmed that \\LinkSteady-AutoRepair is gone.",
+                MB_ICONINFORMATION, kEnrollmentTitle);
+            return;
         }
+        const wchar_t* reason = L"LinkSteady could not verify the requested change.";
+        if (observed == SettingState::Foreign || code == 30)
+            reason = L"Task Scheduler reports a name conflict.";
+        else if (state.repairOperation == RepairOperation::Disable) {
+            if (code == 33) reason = L"Task Scheduler rejected the delete request.";
+            else if (observed == SettingState::On) reason = L"The task is still enabled.";
+            else if (observed == SettingState::Disabled) reason = L"The task is disabled and still registered.";
+            else if (code == 34) reason = L"Task Scheduler still reported the task after the delete request.";
+        }
+        wchar_t details[420]{};
+        swprintf_s(details, L"%ls\n\nTask: \\LinkSteady-AutoRepair\nHelper exit: %lu\n"
+                            L"Exact lookup: 0x%08lX\nRoot enumeration: 0x%08lX",
+                    reason, code, static_cast<unsigned long>(report.exactLookup),
+                    static_cast<unsigned long>(report.rootEnumeration));
+        Inform(window, details, MB_ICONWARNING, kEnrollmentTitle);
         return;
     }
     state.status = {};
@@ -322,22 +325,54 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
     }
 }
 
-int CheckCommand() {
-    const auto status = ReadTcpStatus();
-    char report[96]{};
-    const int length = sprintf_s(report, "local=%d policy=%d effective=%d\r\n",
-                                  status.local, status.policy, status.effective);
+void WriteDiagnostic(const char* report, int length) {
     const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
     DWORD written = 0;
     if (output && output != INVALID_HANDLE_VALUE && length > 0) {
         WriteFile(output, report, static_cast<DWORD>(length), &written, nullptr);
     }
+}
+
+int CheckCommand() {
+    const auto status = ReadTcpStatus();
+    char report[96]{};
+    const int length = sprintf_s(report, "local=%d policy=%d effective=%d\r\n",
+                                  status.local, status.policy, status.effective);
+    WriteDiagnostic(report, length);
     return status.available() ? 0 : 2;
+}
+
+const char* SettingName(SettingState setting) {
+    switch (setting) {
+    case SettingState::Off: return "off";
+    case SettingState::On: return "on";
+    case SettingState::Disabled: return "disabled";
+    case SettingState::Foreign: return "foreign";
+    default: return "unavailable";
+    }
+}
+
+int StatusCommand() {
+    const auto tcp = ReadTcpStatus();
+    const auto task = ObserveAutoRepair();
+    const auto startup = ReadStartup();
+    char report[384]{};
+    const int length = sprintf_s(report,
+        "version=" LINKSTEADY_VERSION "\r\npid=%lu\r\n"
+        "task=\\LinkSteady-AutoRepair\r\n"
+        "taskState=%s\r\nexactLookup=0x%08lX\r\nrootEnumeration=0x%08lX\r\n"
+        "startup=%s\r\nlocal=%d policy=%d effective=%d\r\n",
+        GetCurrentProcessId(), task.state == SettingState::Off ? "absent" : SettingName(task.state),
+        static_cast<unsigned long>(task.exactLookup), static_cast<unsigned long>(task.rootEnumeration),
+        SettingName(startup), tcp.local, tcp.policy, tcp.effective);
+    WriteDiagnostic(report, length);
+    return tcp.available() && task.state != SettingState::Unavailable && startup != SettingState::Unavailable ? 0 : 2;
 }
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int) {
     if (wcscmp(commandLine, L"--check") == 0) return CheckCommand();
+    if (wcscmp(commandLine, L"--status") == 0) return StatusCommand();
     if (*commandLine) return 64;
     const HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Local\\LinkSteady.Portable.Tray");
     if (!mutex) return 1;

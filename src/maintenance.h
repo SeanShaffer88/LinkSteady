@@ -6,6 +6,13 @@ enum class SettingState { Off, On, Disabled, Foreign, Unavailable };
 
 SettingState ReadStartup();
 bool SetStartup(bool enabled);
+
+struct AutoRepairObservation {
+    SettingState state = SettingState::Unavailable;
+    HRESULT exactLookup = E_PENDING;
+    HRESULT rootEnumeration = E_PENDING;
+};
+AutoRepairObservation ObserveAutoRepair();
 SettingState ReadAutoRepair();
 
 enum class RepairOperation { Manual, Enable, Disable };

@@ -12,7 +12,7 @@ Both optional settings start off. The startup value and the scheduled task are t
 
 The Task Scheduler last result is `0x0` after verified repair, `0x14` for an expected skip, `0x15` if the settings provider could not be read, or `0x16` if a change could not be verified. The embedded repair code identifies the installed task. Before upgrading to a version with a new task payload, turn the old task off in the current version and re-enable it in the new version.
 
-LinkSteady queries Task Scheduler again after you enable or remove the task. If it reports that the task is still registered or that the outcome is unverified, open Task Scheduler and refresh the root **Task Scheduler Library** to inspect `LinkSteady-AutoRepair`.
+LinkSteady queries Task Scheduler again after you enable or remove the task. It confirms removal only when the exact lookup reports it missing and the root folder listing, including hidden tasks, agrees. The confirmation and result dialogs include the running app version. If the task is still registered or the outcome is unverified, refresh the root **Task Scheduler Library** to inspect `LinkSteady-AutoRepair`.
 
 To revert a successful repair manually, first turn automatic repair off and verify that the Internet profile is still Normal and unmanaged. Run the following in **Windows PowerShell as Administrator**.
 
@@ -33,6 +33,8 @@ Start-Process ./build/LinkSteady.exe -ArgumentList '--check' -Wait -PassThru -Re
     Select-Object ExitCode
 Get-Content ./build/status.txt
 ```
+
+Use `--status` in place of `--check` to include the executable version, diagnostic process ID, scheduled-task lookup and listing results, and startup registration. The read-only command returns 2 if a result is unavailable. `0x8000000A` means that check did not run. For example, the root listing is unnecessary when the exact lookup finds the task.
 
 The diagnostic returns 0 if the provider furnished a valid tuple, 2 if unavailable, or 64 for unknown arguments. A typical tuple is `local=3 policy=254 effective=0` (Normal, policy unconfigured, local value in effect). The beta executable is unsigned. The menu window class is `LinkSteady.TrayWindow`, its native tray callback is `WM_APP+1`, and the icon ID is 1.
 
