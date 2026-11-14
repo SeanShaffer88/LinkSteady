@@ -76,10 +76,11 @@ constexpr wchar_t kEnrollmentScript[] = LR"ENROLL(
 $ErrorActionPreference = 'Stop'
 $env:PSModulePath = "$PSHOME\Modules"
 function Find-ExactName {
-    try { return $folder.GetTask($name) }
+    try { return $folder.GetTask($uri) }
     catch {
-        if ($_.Exception.HResult -ne -2147024894 -and
-            $_.Exception.InnerException.HResult -ne -2147024894) { throw }
+        $missing = @(-2147024894, -2147024893) # ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
+        if ($_.Exception.HResult -notin $missing -and
+            $_.Exception.InnerException.HResult -notin $missing) { throw }
         return $null
     }
 }
@@ -103,10 +104,10 @@ try {
     if ($null -ne $existing -and !(Owns-Task $existing)) { exit 30 }
     if (!$enable) {
         if ($null -ne $existing) {
-            $existing.Enabled = $false
-            $folder.DeleteTask($name, 0)
+            try { $folder.DeleteTask($name, 0) }
+            catch { exit 33 }
         }
-        if ($null -ne (Find-ExactName)) { exit 31 }
+        if ($null -ne (Find-ExactName)) { exit 34 }
         exit 0
     }
     if ($null -ne $existing) {
@@ -169,37 +170,48 @@ bool Equal(BSTR value, const wchar_t* expected, bool ignoreCase = false) {
                                          ignoreCase ? TRUE : FALSE) == CSTR_EQUAL;
 }
 
-bool OwnsTask(IRegisteredTask* task) {
+enum class TaskOwnership { Owned, Foreign, Unavailable };
+
+TaskOwnership ReadTaskOwnership(IRegisteredTask* task) {
     const auto system = SystemDirectory();
     const auto args = RepairArguments();
-    if (system.empty() || args.empty()) return false;
+    if (system.empty() || args.empty()) return TaskOwnership::Unavailable;
     ComPtr<ITaskDefinition> definition;
     ComPtr<IRegistrationInfo> info;
     Bstr uri, source, description;
     if (FAILED(task->get_Definition(definition.GetAddressOf())) ||
         FAILED(definition->get_RegistrationInfo(info.GetAddressOf())) ||
-        FAILED(info->get_URI(&uri.value)) || !Equal(uri.value, kTaskUri) ||
-        FAILED(info->get_Source(&source.value)) || !Equal(source.value, kTaskSource) ||
-        FAILED(info->get_Description(&description.value)) || !Equal(description.value, kTaskDescription)) return false;
+        FAILED(info->get_URI(&uri.value)) || FAILED(info->get_Source(&source.value)) ||
+        FAILED(info->get_Description(&description.value))) return TaskOwnership::Unavailable;
+    if (!Equal(uri.value, kTaskUri) || !Equal(source.value, kTaskSource) ||
+        !Equal(description.value, kTaskDescription)) return TaskOwnership::Foreign;
     ComPtr<IPrincipal> principal;
     Bstr user;
     TASK_LOGON_TYPE logon = TASK_LOGON_NONE;
     if (FAILED(definition->get_Principal(principal.GetAddressOf())) ||
         FAILED(principal->get_UserId(&user.value)) ||
+        FAILED(principal->get_LogonType(&logon))) return TaskOwnership::Unavailable;
+    if (logon != TASK_LOGON_SERVICE_ACCOUNT ||
         !(Equal(user.value, L"S-1-5-18", true) || Equal(user.value, L"NT AUTHORITY\\SYSTEM", true) ||
-          Equal(user.value, L"SYSTEM", true)) ||
-        FAILED(principal->get_LogonType(&logon)) || logon != TASK_LOGON_SERVICE_ACCOUNT) return false;
+          Equal(user.value, L"SYSTEM", true))) return TaskOwnership::Foreign;
     ComPtr<IActionCollection> actions;
     ComPtr<IAction> first;
     ComPtr<IExecAction> action;
     LONG count = 0;
+    TASK_ACTION_TYPE type{};
+    if (FAILED(definition->get_Actions(actions.GetAddressOf())) ||
+        FAILED(actions->get_Count(&count))) return TaskOwnership::Unavailable;
+    if (count != 1) return TaskOwnership::Foreign;
+    if (FAILED(actions->get_Item(1, first.GetAddressOf())) ||
+        FAILED(first->get_Type(&type))) return TaskOwnership::Unavailable;
+    if (type != TASK_ACTION_EXEC) return TaskOwnership::Foreign;
     Bstr path, workingDirectory, arguments;
-    return SUCCEEDED(definition->get_Actions(actions.GetAddressOf())) &&
-        SUCCEEDED(actions->get_Count(&count)) && count == 1 &&
-        SUCCEEDED(actions->get_Item(1, first.GetAddressOf())) && SUCCEEDED(first.As(&action)) &&
-        SUCCEEDED(action->get_Path(&path.value)) && Equal(path.value, SystemPowerShell(system).c_str(), true) &&
-        SUCCEEDED(action->get_WorkingDirectory(&workingDirectory.value)) && Equal(workingDirectory.value, system.c_str(), true) &&
-        SUCCEEDED(action->get_Arguments(&arguments.value)) && Equal(arguments.value, args.c_str());
+    if (FAILED(first.As(&action)) || FAILED(action->get_Path(&path.value)) ||
+        FAILED(action->get_WorkingDirectory(&workingDirectory.value)) ||
+        FAILED(action->get_Arguments(&arguments.value))) return TaskOwnership::Unavailable;
+    return Equal(path.value, SystemPowerShell(system).c_str(), true) &&
+        Equal(workingDirectory.value, system.c_str(), true) && Equal(arguments.value, args.c_str())
+        ? TaskOwnership::Owned : TaskOwnership::Foreign;
 }
 }
 
@@ -242,15 +254,20 @@ SettingState ReadAutoRepair() {
                                IID_PPV_ARGS(service.GetAddressOf()))) ||
         FAILED(service->Connect(empty, empty, empty, empty))) return SettingState::Unavailable;
     const Bstr root(L"\\");
-    const Bstr name(kTaskName);
-    if (!root.value || !name.value) return SettingState::Unavailable;
+    const Bstr exactPath(kTaskUri);
+    if (!root.value || !exactPath.value) return SettingState::Unavailable;
     ComPtr<ITaskFolder> folder;
     ComPtr<IRegisteredTask> task;
     if (FAILED(service->GetFolder(root.value, folder.GetAddressOf()))) return SettingState::Unavailable;
-    const HRESULT found = folder->GetTask(name.value, task.GetAddressOf());
-    if (found == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)) return SettingState::Off;
-    if (FAILED(found)) return SettingState::Unavailable;
-    if (!OwnsTask(task.Get())) return SettingState::Foreign;
+    const HRESULT found = folder->GetTask(exactPath.value, task.GetAddressOf());
+    if (found == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) || found == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND))
+        return SettingState::Off;
+    if (found != S_OK || !task) return SettingState::Unavailable;
+    switch (ReadTaskOwnership(task.Get())) {
+    case TaskOwnership::Foreign: return SettingState::Foreign;
+    case TaskOwnership::Unavailable: return SettingState::Unavailable;
+    case TaskOwnership::Owned: break;
+    }
     VARIANT_BOOL enabled = VARIANT_FALSE;
     if (FAILED(task->get_Enabled(&enabled))) return SettingState::Unavailable;
     return enabled ? SettingState::On : SettingState::Disabled;

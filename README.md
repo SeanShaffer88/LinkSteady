@@ -12,6 +12,8 @@ Both optional settings start off. The startup value and the scheduled task are t
 
 The Task Scheduler last result is `0x0` after verified repair, `0x14` for an expected skip, `0x15` if the settings provider could not be read, or `0x16` if a change could not be verified. The embedded repair code identifies the installed task. Before upgrading to a version with a new task payload, turn the old task off in the current version and re-enable it in the new version.
 
+LinkSteady queries Task Scheduler again after you enable or remove the task. If it reports that the task is still registered or that the outcome is unverified, open Task Scheduler and refresh the root **Task Scheduler Library** to inspect `LinkSteady-AutoRepair`.
+
 To revert a successful repair manually, first turn automatic repair off and verify that the Internet profile is still Normal and unmanaged. Run the following in **Windows PowerShell as Administrator**.
 
 ```powershell
