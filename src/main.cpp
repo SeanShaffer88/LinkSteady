@@ -141,14 +141,27 @@ void FinishRepair(HWND window) {
     CloseHandle(state.repairProcess);
     state.repairWait = state.repairProcess = nullptr;
     if (state.repairOperation != RepairOperation::Manual) {
-        if (code == 0) {
+        const auto observed = ReadAutoRepair();
+        if (VerifiedAutoRepairChange(state.repairOperation, code, observed)) {
             Inform(window, state.repairOperation == RepairOperation::Enable
                 ? L"Automatic TCP repair is enabled for this PC."
                 : L"The automatic TCP repair task was removed.");
-        } else if (code == 30) {
-            Inform(window, L"A task with the same name already exists and was left in place.", MB_ICONWARNING);
+        } else if (observed == SettingState::Foreign || code == 30) {
+            Inform(window, L"Task Scheduler reports a name conflict. Check LinkSteady-AutoRepair in Task Scheduler.", MB_ICONWARNING);
+        } else if (state.repairOperation == RepairOperation::Disable && code == 33) {
+            Inform(window, L"Task Scheduler rejected the delete request. Check LinkSteady-AutoRepair in Task Scheduler.",
+                   MB_ICONWARNING);
+        } else if (state.repairOperation == RepairOperation::Disable && observed == SettingState::On) {
+            Inform(window, L"The automatic TCP repair task is still enabled. Try again or check LinkSteady-AutoRepair in Task Scheduler.",
+                   MB_ICONWARNING);
+        } else if (state.repairOperation == RepairOperation::Disable && observed == SettingState::Disabled) {
+            Inform(window, L"The automatic TCP repair task is disabled but still registered. Try removing it again.",
+                   MB_ICONWARNING);
+        } else if (state.repairOperation == RepairOperation::Disable && code == 34) {
+            Inform(window, L"Task Scheduler still reported the task after the delete request. Check LinkSteady-AutoRepair in Task Scheduler.",
+                   MB_ICONWARNING);
         } else {
-            Inform(window, L"Windows could not verify the automatic TCP repair setting. Reopen the menu to check its status.",
+            Inform(window, L"LinkSteady could not verify the requested change. Check LinkSteady-AutoRepair in Task Scheduler.",
                    MB_ICONWARNING);
         }
         return;

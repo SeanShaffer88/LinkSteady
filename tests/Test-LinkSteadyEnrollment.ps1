@@ -9,11 +9,11 @@ $errors = $null
 $null = [System.Management.Automation.Language.Parser]::ParseInput($enrollment, [ref]$tokens, [ref]$errors)
 if ($errors -or !$enrollment -or !$repair) { throw 'Could not read the embedded scripts.' }
 $registration = '(?m)^ *\$null = \$folder\.RegisterTaskDefinition\(\$name, \$task, 18, ''S-1-5-18'', \$null, 5, \$sddl\)$'
-$disable = '(?m)^ *\$existing\.Enabled = \$false$'
-$deletion = '(?m)^ *\$folder\.DeleteTask\(\$name, 0\)$'
+$deletion = '(?m)^ *try \{ \$folder\.DeleteTask\(\$name, 0\) \}$'
 if ([regex]::Matches($enrollment, $registration).Count -ne 1 -or
-    [regex]::Matches($enrollment, $disable).Count -ne 1 -or
-    [regex]::Matches($enrollment, $deletion).Count -ne 1) { throw 'Unexpected task write boundary.' }
+    [regex]::Matches($enrollment, $deletion).Count -ne 1 -or
+    [regex]::Matches($enrollment, 'DeleteTask').Count -ne 1 -or
+    [regex]::Matches($enrollment, '\$existing\.Enabled\s*=').Count -ne 0) { throw 'Unexpected task write boundary.' }
 $replacement = @'
     [xml]$xml = $task.XmlText
     if ($xml.Task.Principals.Principal.UserId -ne 'S-1-5-18' -or
@@ -35,8 +35,7 @@ $replacement = @'
     exit 42
 '@
 $validation = [regex]::Replace($enrollment, $registration, [Text.RegularExpressions.MatchEvaluator]{ param($match) $replacement })
-$validation = [regex]::Replace($validation, $disable, "    throw 'Disable sentinel reached'")
-$validation = [regex]::Replace($validation, $deletion, "    throw 'Delete sentinel reached'")
+$validation = [regex]::Replace($validation, $deletion, "    try { throw 'Delete sentinel reached' }")
 $validation = $validation.Replace('catch { exit 31 }','catch { [Console]::Error.WriteLine($_.ToString()); exit 31 }')
 $taskName = 'LinkSteady-Validation-' + [Guid]::NewGuid().ToString('N')
 $guard = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($repair))

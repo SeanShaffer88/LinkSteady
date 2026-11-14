@@ -1,6 +1,15 @@
 #include "../src/maintenance.h"
 #include <objbase.h>
 
+static_assert(VerifiedAutoRepairChange(RepairOperation::Disable, 0, SettingState::Off));
+static_assert(!VerifiedAutoRepairChange(RepairOperation::Disable, 0, SettingState::On));
+static_assert(!VerifiedAutoRepairChange(RepairOperation::Disable, 0, SettingState::Disabled));
+static_assert(!VerifiedAutoRepairChange(RepairOperation::Disable, 0, SettingState::Foreign));
+static_assert(!VerifiedAutoRepairChange(RepairOperation::Disable, 0, SettingState::Unavailable));
+static_assert(!VerifiedAutoRepairChange(RepairOperation::Disable, 31, SettingState::Off));
+static_assert(VerifiedAutoRepairChange(RepairOperation::Enable, 0, SettingState::On));
+static_assert(!VerifiedAutoRepairChange(RepairOperation::Enable, 0, SettingState::Off));
+
 int main() {
     GUID id{};
     wchar_t name[100]{};
