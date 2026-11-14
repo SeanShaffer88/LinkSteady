@@ -245,32 +245,63 @@ bool SetStartup(bool enabled) {
     return result == ERROR_SUCCESS && ReadStartup() == desired;
 }
 
-SettingState ReadAutoRepair() {
+AutoRepairObservation ObserveAutoRepair() {
+    AutoRepairObservation observed;
     ComApartment apartment;
-    if (FAILED(apartment.result)) return SettingState::Unavailable;
+    if (FAILED(apartment.result)) return observed;
     ComPtr<ITaskService> service;
     const VARIANT empty{};
     if (FAILED(CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER,
                                IID_PPV_ARGS(service.GetAddressOf()))) ||
-        FAILED(service->Connect(empty, empty, empty, empty))) return SettingState::Unavailable;
+        FAILED(service->Connect(empty, empty, empty, empty))) return observed;
     const Bstr root(L"\\");
     const Bstr exactPath(kTaskUri);
-    if (!root.value || !exactPath.value) return SettingState::Unavailable;
+    if (!root.value || !exactPath.value) return observed;
     ComPtr<ITaskFolder> folder;
     ComPtr<IRegisteredTask> task;
-    if (FAILED(service->GetFolder(root.value, folder.GetAddressOf()))) return SettingState::Unavailable;
-    const HRESULT found = folder->GetTask(exactPath.value, task.GetAddressOf());
-    if (found == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) || found == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND))
-        return SettingState::Off;
-    if (found != S_OK || !task) return SettingState::Unavailable;
+    if (FAILED(service->GetFolder(root.value, folder.GetAddressOf()))) return observed;
+    observed.exactLookup = folder->GetTask(exactPath.value, task.GetAddressOf());
+    if (observed.exactLookup == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ||
+        observed.exactLookup == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)) {
+        ComPtr<IRegisteredTaskCollection> tasks;
+        observed.rootEnumeration = folder->GetTasks(TASK_ENUM_HIDDEN, tasks.GetAddressOf());
+        if (observed.rootEnumeration != S_OK || !tasks) return observed;
+        LONG count = 0;
+        observed.rootEnumeration = tasks->get_Count(&count);
+        if (observed.rootEnumeration != S_OK || count < 0 || count > 10000) return observed;
+        for (LONG index = 1; index <= count; ++index) {
+            VARIANT item{};
+            item.vt = VT_I4;
+            item.lVal = index;
+            ComPtr<IRegisteredTask> entry;
+            observed.rootEnumeration = tasks->get_Item(item, entry.GetAddressOf());
+            if (observed.rootEnumeration != S_OK || !entry) return observed;
+            Bstr entryPath;
+            observed.rootEnumeration = entry->get_Path(&entryPath.value);
+            if (observed.rootEnumeration != S_OK || !entryPath.value) return observed;
+            // A conflicting observation leaves absence unverified.
+            if (Equal(entryPath.value, kTaskUri, true)) {
+                observed.rootEnumeration = HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
+                return observed;
+            }
+        }
+        observed.state = SettingState::Off;
+        return observed;
+    }
+    if (observed.exactLookup != S_OK || !task) return observed;
     switch (ReadTaskOwnership(task.Get())) {
-    case TaskOwnership::Foreign: return SettingState::Foreign;
-    case TaskOwnership::Unavailable: return SettingState::Unavailable;
+    case TaskOwnership::Foreign: observed.state = SettingState::Foreign; return observed;
+    case TaskOwnership::Unavailable: return observed;
     case TaskOwnership::Owned: break;
     }
     VARIANT_BOOL enabled = VARIANT_FALSE;
-    if (FAILED(task->get_Enabled(&enabled))) return SettingState::Unavailable;
-    return enabled ? SettingState::On : SettingState::Disabled;
+    if (FAILED(task->get_Enabled(&enabled))) return observed;
+    observed.state = enabled ? SettingState::On : SettingState::Disabled;
+    return observed;
+}
+
+SettingState ReadAutoRepair() {
+    return ObserveAutoRepair().state;
 }
 
 DWORD LaunchRepairOperation(HWND window, RepairOperation operation, HANDLE& process) {
