@@ -1,0 +1,41 @@
+#requires -Version 7.0
+param([string]$VcVarsPath)
+$ErrorActionPreference = 'Stop'
+if (-not $VcVarsPath) {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    $install = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    if ($LASTEXITCODE -ne 0 -or -not $install) { throw 'MSVC x64 tools were not found.' }
+    $VcVarsPath = Join-Path $install 'VC\Auxiliary\Build\vcvars64.bat'
+}
+$VcVarsPath = (Get-Item -LiteralPath $VcVarsPath).FullName
+if ([IO.Path]::GetExtension($VcVarsPath) -ne '.bat' -or $VcVarsPath -match '["%&^|<>\r\n]') {
+    throw 'Use a trusted vcvars64.bat path without cmd metacharacters.'
+}
+$build = Join-Path $PSScriptRoot 'build'
+$src = Join-Path $PSScriptRoot 'src'
+$null = New-Item -Path $build -ItemType Directory -Force
+Push-Location -LiteralPath $src
+try {
+    $envSetup = & "$env:SystemRoot\System32\cmd.exe" /d /c "call `"$VcVarsPath`" >nul && set"
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    foreach ($line in $envSetup) {
+        if ($line -match '^([^=]+)=(.*)$') {
+            [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+        }
+    }
+    if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64' -or -not $env:WindowsSdkDir) {
+        throw 'The setup did not select the x64 MSVC and Windows SDK environment.'
+    }
+    $compiler = (Get-Command cl.exe -CommandType Application).Source
+    $resourceCompiler = (Get-Command rc.exe -CommandType Application).Source
+    & $resourceCompiler /nologo "/fo$build\resources.res" resources.rc
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Push-Location -LiteralPath $build
+    try {
+        & $compiler /nologo /std:c++20 /W4 /WX /O1 /MT /EHsc /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN `
+            "$src\main.cpp" "$src\network.cpp" "$build\resources.res" /Fe:LinkSteady.exe /link `
+            /SUBSYSTEM:WINDOWS /MACHINE:X64 /MANIFEST:NO /INCREMENTAL:NO /OPT:REF /OPT:ICF `
+            user32.lib shell32.lib iphlpapi.lib wbemuuid.lib ole32.lib oleaut32.lib crypt32.lib
+        exit $LASTEXITCODE
+    } finally { Pop-Location }
+} finally { Pop-Location }

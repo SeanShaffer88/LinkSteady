@@ -1,0 +1,373 @@
+#include "network.h"
+#include <shellapi.h>
+#include <iphlpapi.h>
+#include <wincrypt.h>
+#include <atomic>
+#include <cstring>
+#include <iterator>
+
+namespace {
+constexpr wchar_t kTitle[] = L"LinkSteady";
+constexpr wchar_t kClass[] = L"LinkSteady.TrayWindow";
+constexpr UINT kIconId = 1;
+constexpr UINT kTray = WM_APP + 1, kNetwork = WM_APP + 2, kChecked = WM_APP + 3, kRepaired = WM_APP + 4;
+enum Menu : UINT { Check = 1, Restore, NetworkSettings, Exit };
+
+struct State {
+    NOTIFYICONDATAW icon{};
+    UINT taskbarCreated = 0;
+    HANDLE routes = nullptr, interfaces = nullptr;
+    HANDLE repairProcess = nullptr, repairWait = nullptr;
+    TcpStatus status;
+    bool checking = false, showResult = false, menuOpen = false, recheck = false;
+    bool checkedOnce = false;
+    bool iconAdded = false, iconV4 = false;
+    std::atomic_bool networkQueued{};
+} state;
+
+DWORD WINAPI QueryTcp(void* context) {
+    const auto status = ReadTcpStatus();
+    const auto packed = status.available()
+        ? static_cast<WPARAM>(status.local + 1) | (static_cast<WPARAM>(status.policy) << 8) |
+          (static_cast<WPARAM>(status.effective) << 16)
+        : 0;
+    PostMessageW(static_cast<HWND>(context), kChecked, packed, 0);
+    return 0;
+}
+
+void UpdateTip() {
+    if (!state.iconAdded) return;
+    const auto tip = !state.checkedOnce ? L"LinkSteady: checking TCP auto-tuning..."
+        : std::wstring(L"LinkSteady: TCP auto-tuning ") + DescribeTcp(state.status);
+    wcsncpy_s(state.icon.szTip, tip.c_str(), _TRUNCATE);
+    const UINT previousFlags = state.icon.uFlags;
+    state.icon.uFlags = NIF_TIP | NIF_SHOWTIP;
+    Shell_NotifyIconW(NIM_MODIFY, &state.icon);
+    state.icon.uFlags = previousFlags;
+}
+
+void CheckTcp(HWND window, bool display) {
+    state.showResult = state.showResult || display;
+    if (state.checking) return;
+    state.checking = QueueUserWorkItem(QueryTcp, window, WT_EXECUTEDEFAULT) != FALSE;
+    if (!state.checking) PostMessageW(window, kChecked, 0, 0);
+}
+
+void AddIcon(HWND window) {
+    state.icon = {};
+    state.icon.cbSize = sizeof(state.icon);
+    state.icon.hWnd = window;
+    state.icon.uID = kIconId;
+    state.icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+    state.icon.uCallbackMessage = kTray;
+    state.icon.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101));
+    if (!state.icon.hIcon) state.icon.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wcscpy_s(state.icon.szTip, L"LinkSteady");
+    state.iconAdded = Shell_NotifyIconW(NIM_ADD, &state.icon) != FALSE;
+    state.icon.uVersion = NOTIFYICON_VERSION_4;
+    state.iconV4 = state.iconAdded && Shell_NotifyIconW(NIM_SETVERSION, &state.icon) != FALSE;
+    UpdateTip();
+}
+
+void Inform(HWND window, const wchar_t* message, UINT icon = MB_ICONINFORMATION) {
+    MessageBoxW(window, message, kTitle, MB_OK | icon);
+}
+
+// Only this embedded operation can be passed to the elevated system executable.
+constexpr wchar_t kRestoreScript[] = LR"PS(
+$ErrorActionPreference = 'Stop'
+$env:PSModulePath = "$PSHOME\Modules"
+try {
+    Microsoft.PowerShell.Core\Import-Module -Name "$PSHOME\Modules\CimCmdlets\CimCmdlets.psd1" -ErrorAction Stop
+    $filter = "SettingName = 'Internet'"
+    $before = @(CimCmdlets\Get-CimInstance -Namespace 'root/StandardCimv2' -ClassName 'MSFT_NetTCPSetting' -Filter $filter -OperationTimeoutSec 10)
+    if ($before.Count -ne 1 -or $before[0].AutoTuningLevelLocal -isnot [byte] -or
+        $before[0].AutoTuningLevelGroupPolicy -isnot [byte] -or $before[0].AutoTuningLevelEffective -isnot [byte] -or
+        $before[0].AutoTuningLevelLocal -ne 0 -or $before[0].AutoTuningLevelGroupPolicy -ne 254 -or
+        $before[0].AutoTuningLevelEffective -ne 0) { exit 20 }
+} catch { exit 21 }
+try {
+    CimCmdlets\Set-CimInstance -InputObject $before[0] -Property @{AutoTuningLevelLocal=[byte]3} -OperationTimeoutSec 10
+    $after = @(CimCmdlets\Get-CimInstance -Namespace 'root/StandardCimv2' -ClassName 'MSFT_NetTCPSetting' -Filter $filter -OperationTimeoutSec 10)
+    if ($after.Count -eq 1 -and $after[0].AutoTuningLevelLocal -eq 3 -and
+        $after[0].AutoTuningLevelGroupPolicy -eq 254 -and $after[0].AutoTuningLevelEffective -eq 0) { exit 0 }
+} catch {}
+exit 22
+)PS";
+
+void CALLBACK RepairComplete(void* context, BOOLEAN) {
+    PostMessageW(static_cast<HWND>(context), kRepaired, 0, 0);
+}
+
+void RestoreNormal(HWND window) {
+    if (!state.status.repairable() || state.repairProcess) return;
+    const auto choice = MessageBoxW(window,
+        L"Restore the Windows Internet TCP profile from Disabled to Normal?\n\n"
+        L"Normal lets Windows adjust the TCP receive window as connections need it. "
+        L"This does not change DNS, adapters, or other TCP profiles. Administrator approval is required.\n\n"
+        L"The previous value is Disabled. See the README for how to restore it.",
+        kTitle, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
+    if (choice != IDYES) return;
+
+    wchar_t sys[MAX_PATH]{};
+    const UINT length = GetSystemDirectoryW(sys, static_cast<UINT>(std::size(sys)));
+    if (!length || length >= std::size(sys)) {
+        Inform(window, L"The Windows system directory could not be found.", MB_ICONWARNING);
+        return;
+    }
+    const auto powerShell = std::wstring(sys) + L"\\WindowsPowerShell\\v1.0\\powershell.exe";
+    constexpr auto flags = CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF;
+    const auto* bytes = reinterpret_cast<const BYTE*>(kRestoreScript);
+    constexpr DWORD size = sizeof(kRestoreScript) - sizeof(wchar_t);
+    DWORD chars = 0;
+    if (!CryptBinaryToStringW(bytes, size, flags, nullptr, &chars) || !chars) {
+        Inform(window, L"The repair command could not be prepared.", MB_ICONWARNING);
+        return;
+    }
+    std::wstring encoded(chars, L'\0');
+    if (!CryptBinaryToStringW(bytes, size, flags, encoded.data(), &chars)) {
+        Inform(window, L"The repair command could not be prepared.", MB_ICONWARNING);
+        return;
+    }
+    const auto args = std::wstring(L"-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ") + encoded.c_str();
+    SHELLEXECUTEINFOW launch{};
+    launch.cbSize = sizeof(launch);
+    launch.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    launch.hwnd = window;
+    launch.lpVerb = L"runas";
+    launch.lpFile = powerShell.c_str();
+    launch.lpParameters = args.c_str();
+    launch.lpDirectory = sys;
+    launch.nShow = SW_HIDE;
+    if (!ShellExecuteExW(&launch)) {
+        const DWORD error = GetLastError();
+        Inform(window, error == ERROR_CANCELLED ? L"Repair canceled. No change was requested."
+                                                 : L"Windows could not start the repair.", MB_ICONWARNING);
+        return;
+    }
+    if (!launch.hProcess) {
+        Inform(window, L"Windows did not provide a repair result. Use Check now to inspect the current setting.",
+               MB_ICONWARNING);
+        CheckTcp(window, false);
+        return;
+    }
+    state.repairProcess = launch.hProcess;
+    if (!RegisterWaitForSingleObject(&state.repairWait, state.repairProcess, RepairComplete, window,
+                                     INFINITE, WT_EXECUTEONLYONCE)) {
+        CloseHandle(state.repairProcess);
+        state.repairProcess = nullptr;
+        Inform(window, L"The repair result could not be tracked. Use Check now to inspect the current setting.",
+               MB_ICONWARNING);
+        CheckTcp(window, false);
+    }
+}
+
+void FinishRepair(HWND window) {
+    if (!state.repairProcess || WaitForSingleObject(state.repairProcess, 0) != WAIT_OBJECT_0) return;
+    DWORD code = MAXDWORD;
+    GetExitCodeProcess(state.repairProcess, &code);
+    if (state.repairWait) UnregisterWaitEx(state.repairWait, INVALID_HANDLE_VALUE);
+    CloseHandle(state.repairProcess);
+    state.repairWait = state.repairProcess = nullptr;
+    state.status = {};
+    state.checkedOnce = false;
+    state.recheck = state.checking;
+    UpdateTip();
+    CheckTcp(window, false);
+    switch (code) {
+    case 0: Inform(window, L"The Internet TCP profile was restored to Normal and verified."); break;
+    case 20: Inform(window, L"The profile changed or is managed by policy. No changes were made.", MB_ICONWARNING); break;
+    case 21: Inform(window, L"Windows could not verify the original profile. No changes were made.", MB_ICONWARNING); break;
+    default: Inform(window, L"The repair could not be verified. Use Check now to inspect the current setting.", MB_ICONWARNING);
+    }
+}
+
+void ExitTray(HWND window) {
+    if (state.repairProcess &&
+        MessageBoxW(window, L"The repair may finish after LinkSteady exits. Exit now?", kTitle,
+                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
+    DestroyWindow(window);
+}
+
+void ShowMenu(HWND window, POINT at) {
+    if (state.menuOpen) return;
+    state.menuOpen = true;
+    CheckTcp(window, false);
+    HMENU menu = CreatePopupMenu();
+    if (!menu) {
+        state.menuOpen = false;
+        return;
+    }
+    const auto title = !state.checkedOnce ? L"TCP auto-tuning: Checking..."
+        : std::wstring(L"TCP auto-tuning (last check): ") + DescribeTcp(state.status);
+    constexpr UINT label = MF_STRING | MF_GRAYED;
+    AppendMenuW(menu, label, 0, title.c_str());
+    AppendMenuW(menu, label, 0, DescribeLink(AF_INET).c_str());
+    AppendMenuW(menu, label, 0, DescribeLink(AF_INET6).c_str());
+    AppendMenuW(menu, label, 0, L"Local link rates are not internet speed");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, Check, L"&Check now");
+    AppendMenuW(menu, MF_STRING | (state.status.repairable() && !state.repairProcess ? MF_ENABLED : MF_GRAYED),
+                Restore, L"&Restore TCP auto-tuning to Normal...");
+    AppendMenuW(menu, MF_STRING, NetworkSettings, L"Open Windows &network settings");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, Exit, L"E&xit LinkSteady");
+
+    SetForegroundWindow(window);
+    const UINT command = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                                          at.x, at.y, window, nullptr);
+    PostMessageW(window, WM_NULL, 0, 0);
+    Shell_NotifyIconW(NIM_SETFOCUS, &state.icon);
+    DestroyMenu(menu);
+    switch (command) {
+    case Check: CheckTcp(window, true); break;
+    case Restore: RestoreNormal(window); break;
+    case NetworkSettings:
+        if (reinterpret_cast<INT_PTR>(ShellExecuteW(window, L"open", L"ms-settings:network-status",
+                                                   nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+            Inform(window, L"Windows Settings could not be opened.", MB_ICONWARNING);
+        break;
+    case Exit: ExitTray(window); break;
+    default: break;
+    }
+    state.menuOpen = false;
+}
+
+void NotifyNetwork(void* context) {
+    if (!state.networkQueued.exchange(true) && !PostMessageW(static_cast<HWND>(context), kNetwork, 0, 0))
+        state.networkQueued.store(false);
+}
+void CALLBACK RouteChanged(void* context, PMIB_IPFORWARD_ROW2, MIB_NOTIFICATION_TYPE) { NotifyNetwork(context); }
+void CALLBACK InterfaceChanged(void* context, PMIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE) { NotifyNetwork(context); }
+
+LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
+    if (state.taskbarCreated && message == state.taskbarCreated) {
+        AddIcon(window);
+        return 0;
+    }
+    switch (message) {
+    case kTray:
+        if (state.iconV4 ? HIWORD(lp) == kIconId : wp == kIconId) {
+            const auto event = state.iconV4 ? LOWORD(lp) : lp;
+            if (event == WM_CONTEXTMENU || event == NIN_SELECT || event == NIN_KEYSELECT ||
+                (!state.iconV4 && (event == WM_RBUTTONUP || event == WM_LBUTTONUP))) {
+                POINT at{};
+                // Use the tray icon bounds even for keyboard activation.
+                NOTIFYICONIDENTIFIER id{};
+                id.cbSize = sizeof(id);
+                id.hWnd = window;
+                id.uID = kIconId;
+                RECT bounds{};
+                if (SUCCEEDED(Shell_NotifyIconGetRect(&id, &bounds))) {
+                    at = {bounds.left + (bounds.right - bounds.left) / 2, bounds.top};
+                } else if (!GetCursorPos(&at)) {
+                    at = {0, 0};
+                }
+                ShowMenu(window, at);
+            }
+        }
+        return 0;
+    case kNetwork:
+        state.networkQueued.store(false);
+        CheckTcp(window, false);
+        return 0;
+    case kChecked: {
+        state.checking = false;
+        if (state.recheck) {
+            state.recheck = false;
+            CheckTcp(window, false);
+            return 0;
+        }
+        state.checkedOnce = true;
+        const int local = static_cast<int>(wp & 255) - 1;
+        const int policy = static_cast<int>((wp >> 8) & 255);
+        const int effective = static_cast<int>((wp >> 16) & 255);
+        state.status = local >= 0 && local <= 4 && (policy <= 4 || policy >= 254) && effective <= 1
+            ? TcpStatus{local, policy, effective} : TcpStatus{};
+        UpdateTip();
+        if (state.showResult) {
+            state.showResult = false;
+            auto result = std::wstring(L"TCP auto-tuning: ") + DescribeTcp(state.status) +
+                L"\n\n" + DescribeLink(AF_INET) + L"\n" + DescribeLink(AF_INET6) +
+                L"\n\nLocal link rates are not internet speed.";
+            Inform(window, result.c_str());
+        }
+        return 0;
+    }
+    case kRepaired: FinishRepair(window); return 0;
+    case WM_CLOSE:
+        ExitTray(window);
+        return 0;
+    case WM_DESTROY:
+        if (state.routes) CancelMibChangeNotify2(state.routes);
+        if (state.interfaces) CancelMibChangeNotify2(state.interfaces);
+        if (state.repairWait) UnregisterWaitEx(state.repairWait, INVALID_HANDLE_VALUE);
+        if (state.repairProcess) CloseHandle(state.repairProcess);
+        if (state.iconAdded) Shell_NotifyIconW(NIM_DELETE, &state.icon);
+        PostQuitMessage(0);
+        return 0;
+    default: return DefWindowProcW(window, message, wp, lp);
+    }
+}
+
+int CheckCommand() {
+    const auto status = ReadTcpStatus();
+    char report[96]{};
+    const int length = sprintf_s(report, "local=%d policy=%d effective=%d\r\n",
+                                  status.local, status.policy, status.effective);
+    const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD written = 0;
+    if (output && output != INVALID_HANDLE_VALUE && length > 0) {
+        WriteFile(output, report, static_cast<DWORD>(length), &written, nullptr);
+    }
+    return status.available() ? 0 : 2;
+}
+}
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int) {
+    if (wcscmp(commandLine, L"--check") == 0) return CheckCommand();
+    if (*commandLine) return 64;
+    const HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Local\\LinkSteady.Portable.Tray");
+    if (!mutex) return 1;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(mutex);
+        return 0;
+    }
+    state.taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    WNDCLASSEXW type{};
+    type.cbSize = sizeof(type);
+    type.hInstance = instance;
+    type.lpfnWndProc = WindowProc;
+    type.lpszClassName = kClass;
+    if (!RegisterClassExW(&type)) {
+        CloseHandle(mutex);
+        return 1;
+    }
+    const HWND window = CreateWindowExW(WS_EX_TOOLWINDOW, kClass, kTitle, WS_POPUP, 0, 0, 0, 0,
+                                        nullptr, nullptr, instance, nullptr);
+    if (!window) {
+        CloseHandle(mutex);
+        return 1;
+    }
+    AddIcon(window);
+    if (!state.iconAdded) {
+        Inform(window, L"The Windows notification area could not start LinkSteady.", MB_ICONWARNING);
+        DestroyWindow(window);
+        CloseHandle(mutex);
+        return 1;
+    }
+    if (NotifyRouteChange2(AF_UNSPEC, RouteChanged, window, FALSE, &state.routes) != NO_ERROR)
+        state.routes = nullptr;
+    if (NotifyIpInterfaceChange(AF_UNSPEC, InterfaceChanged, window, FALSE, &state.interfaces) != NO_ERROR)
+        state.interfaces = nullptr;
+    CheckTcp(window, false);
+
+    MSG msg{};
+    BOOL result;
+    while ((result = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    CloseHandle(mutex);
+    return result < 0 ? 1 : static_cast<int>(msg.wParam);
+}

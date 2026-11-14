@@ -1,0 +1,12 @@
+# LinkSteady alpha specification
+
+Deliver a portable native Windows x64 tray utility (MSVC, Windows SDK, static C++ runtime). Keep it useful with no administrator rights, installer, scheduled work, background traffic, or persistent app data.
+
+- Use the native taskbar menu, with pointer and keyboard activation. Show the Internet TCP template and the negotiated local link rates for the active default routes. Never label either rate as achieved internet throughput.
+- Observe the default routes via IP Helper notifications. Read the TCP template through Windows WMI at launch and when opening the menu or requesting a new check. The tray process sleeps between events.
+- Offer one explicit Internet TCP template repair when local auto-tuning is Disabled and no policy owns it. Explain the change before handing a fixed operation to trusted Windows PowerShell via UAC. Revalidate the input state immediately before the write, and report success only after structured readback. Never change policy, other TCP templates, or other settings.
+- Recover the tray icon after Explorer restarts. A second launch exits and leaves the existing instance in place. Exit removes the tray icon and subscriptions. No external network probing or startup registration.
+
+Run `pwsh -NoProfile -File ./build.ps1` to build. Run `build/LinkSteady.exe --check` as a read-only provider diagnostic. See README for exit codes and verification boundaries.
+
+`src/network.cpp` owns the Windows observer reads; `src/main.cpp` owns tray behavior and explicit repair; `src/resources.rc` supplies the manifest and executable metadata.
