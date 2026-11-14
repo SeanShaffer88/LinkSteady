@@ -1,5 +1,5 @@
 #requires -Version 7.0
-param([string]$VcVarsPath, [switch]$TestStartup, [switch]$TestIp)
+param([string]$VcVarsPath, [switch]$TestStartup, [switch]$TestIp, [switch]$TestTraffic)
 $ErrorActionPreference = 'Stop'
 if (-not $VcVarsPath) {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
@@ -51,6 +51,14 @@ try {
                 /SUBSYSTEM:CONSOLE /MACHINE:X64 /INCREMENTAL:NO iphlpapi.lib wbemuuid.lib ole32.lib oleaut32.lib ws2_32.lib winhttp.lib
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & .\LinkSteadyIpFixture.exe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
+        if ($TestTraffic) {
+            & $compiler /nologo /std:c++20 /W4 /WX /O1 /MT /EHsc /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN `
+                "$PSScriptRoot\tests\traffic-fixture.cpp" "$src\network.cpp" /Fe:LinkSteadyTrafficFixture.exe /link `
+                /SUBSYSTEM:CONSOLE /MACHINE:X64 /INCREMENTAL:NO iphlpapi.lib wbemuuid.lib ole32.lib oleaut32.lib ws2_32.lib winhttp.lib
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & .\LinkSteadyTrafficFixture.exe
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         }
         exit 0

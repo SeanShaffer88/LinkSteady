@@ -4,6 +4,7 @@ Portable Windows x64 tray utility that checks Windows TCP receive auto-tuning an
 
 - **TCP auto-tuning** is the last completed read of the Windows Internet TCP profile. Opening the menu or changing route/interface state prompts a fresh read. Windows manages the receive window automatically when the setting is **Normal**. This is a throughput-related baseline; the app does not measure internet speed or diagnose every possible bottleneck.
 - **IPv4/IPv6 local link** shows the negotiated rates of each family’s lowest metric active default route when it is physical and unambiguous. Actual internet throughput also depends on the ISP, Wi-Fi conditions, VPN, destination, and congestion. Application traffic may use other routes.
+- **Measure adapter traffic (5 sec)** displays average receive and transmit Mbps from Windows interface counters, alongside the adapter's reported negotiated link rates. The sample uses a single default-route adapter, preferring IPv4. LinkSteady sends no test traffic. An idle adapter can show zero traffic. The sample is discarded when Windows reports a route or interface change, the counters decrease, or the timing is unsuitable. If change notifications are unavailable, the sample cannot start.
 - **Copy local IP address** copies the Windows-selected source address on the lowest-metric active default route, preferring IPv4 and falling back to IPv6. This lookup is local.
 - **Copy public IP address** asks before contacting [ipify](https://www.ipify.org/) over HTTPS, then copies the single IPv4 or IPv6 address returned for that connection. The service sees the connection's public address. LinkSteady uses a direct request, so a network that requires a proxy may prevent the lookup. The app skips copying if the clipboard changed while it waited.
 - **Restore TCP auto-tuning to Normal** is offered only when the local Internet profile is Disabled and no group policy controls it. Confirm the prompt and Windows UAC to proceed. LinkSteady rechecks the original state immediately before changing it and reports success only after reading back Normal. Other settings and profiles are left alone. If you exit while a repair is pending, Windows may finish the operation independently.
@@ -45,6 +46,7 @@ Get-Content ./build/status.txt
 ```
 
 Run the same build with `-TestIp` to check public response parsing offline.
+Use `-TestTraffic` to build and run the offline traffic fixture. To check the Windows counter reader on a connected PC, run `./build/LinkSteadyTrafficFixture.exe --live`. The live fixture checks the endpoints of the sample. The tray also invalidates samples when it receives Windows network-change notifications.
 
 Use `--status` in place of `--check` to include the executable version, diagnostic process ID, scheduled-task lookup and listing results, startup registration, and DHCP renewal eligibility. The read-only command returns 2 if it cannot determine TCP, scheduled-task, or startup status. `0x8000000A` means that check did not run. For example, the root listing is unnecessary when the exact lookup finds the task.
 
