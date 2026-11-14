@@ -1,0 +1,291 @@
+#include "maintenance.h"
+#include <shellapi.h>
+#include <taskschd.h>
+#include <wincrypt.h>
+#include <wrl/client.h>
+#include <iterator>
+
+namespace {
+using Microsoft::WRL::ComPtr;
+constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr wchar_t kStartupName[] = L"LinkSteady";
+constexpr wchar_t kTaskName[] = L"LinkSteady-AutoRepair";
+constexpr wchar_t kTaskUri[] = L"\\LinkSteady-AutoRepair";
+constexpr wchar_t kTaskSource[] = L"LinkSteady";
+constexpr wchar_t kTaskDescription[] = L"LinkSteady automatic repair for the Windows Internet TCP profile.";
+
+std::wstring StartupCommand() {
+    wchar_t executable[260]{};
+    const DWORD length = GetModuleFileNameW(nullptr, executable, static_cast<DWORD>(std::size(executable)));
+    if (!length || length > 258) return {};
+    return std::wstring(L"\"") + executable + L"\"";
+}
+
+std::wstring SystemDirectory() {
+    wchar_t directory[MAX_PATH]{};
+    const UINT length = GetSystemDirectoryW(directory, static_cast<UINT>(std::size(directory)));
+    return length && length < std::size(directory) ? directory : L"";
+}
+
+std::wstring SystemPowerShell(const std::wstring& system) {
+    return system + L"\\WindowsPowerShell\\v1.0\\powershell.exe";
+}
+
+std::wstring Encode(const std::wstring& value) {
+    constexpr DWORD flags = CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF;
+    const auto* bytes = reinterpret_cast<const BYTE*>(value.data());
+    const DWORD size = static_cast<DWORD>(value.size() * sizeof(wchar_t));
+    DWORD chars = 0;
+    if (!CryptBinaryToStringW(bytes, size, flags, nullptr, &chars) || !chars) return {};
+    std::wstring encoded(chars, L'\0');
+    if (!CryptBinaryToStringW(bytes, size, flags, encoded.data(), &chars)) return {};
+    encoded.resize(chars);
+    return encoded;
+}
+
+std::wstring Arguments(const std::wstring& script) {
+    const auto encoded = Encode(script);
+    if (encoded.empty()) return {};
+    return L"-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + encoded;
+}
+
+// Keep this v1 payload stable: its normalized bytes identify registered tasks.
+// Future payload changes must recognize known earlier actions or require removal with the old app.
+constexpr wchar_t kRestoreScript[] = LR"PS(
+$ErrorActionPreference = 'Stop'
+$env:PSModulePath = "$PSHOME\Modules"
+try {
+    Microsoft.PowerShell.Core\Import-Module -Name "$PSHOME\Modules\CimCmdlets\CimCmdlets.psd1" -ErrorAction Stop
+    $filter = "SettingName = 'Internet'"
+    $before = @(CimCmdlets\Get-CimInstance -Namespace 'root/StandardCimv2' -ClassName 'MSFT_NetTCPSetting' -Filter $filter -OperationTimeoutSec 10)
+    if ($before.Count -ne 1 -or $before[0].AutoTuningLevelLocal -isnot [byte] -or
+        $before[0].AutoTuningLevelGroupPolicy -isnot [byte] -or $before[0].AutoTuningLevelEffective -isnot [byte] -or
+        $before[0].AutoTuningLevelLocal -ne 0 -or $before[0].AutoTuningLevelGroupPolicy -ne 254 -or
+        $before[0].AutoTuningLevelEffective -ne 0) { exit 20 }
+} catch { exit 21 }
+try {
+    CimCmdlets\Set-CimInstance -InputObject $before[0] -Property @{AutoTuningLevelLocal=[byte]3} -OperationTimeoutSec 10
+    $after = @(CimCmdlets\Get-CimInstance -Namespace 'root/StandardCimv2' -ClassName 'MSFT_NetTCPSetting' -Filter $filter -OperationTimeoutSec 10)
+    if ($after.Count -eq 1 -and $after[0].AutoTuningLevelLocal -eq 3 -and
+        $after[0].AutoTuningLevelGroupPolicy -eq 254 -and $after[0].AutoTuningLevelEffective -eq 0) { exit 0 }
+} catch {}
+exit 22
+)PS";
+
+constexpr wchar_t kEnrollmentScript[] = LR"ENROLL(
+$ErrorActionPreference = 'Stop'
+$env:PSModulePath = "$PSHOME\Modules"
+function Find-ExactName {
+    try { return $folder.GetTask($name) }
+    catch {
+        if ($_.Exception.HResult -ne -2147024894 -and
+            $_.Exception.InnerException.HResult -ne -2147024894) { throw }
+        return $null
+    }
+}
+function Owns-Task($existing) {
+    $d = $existing.Definition
+    if ($d.RegistrationInfo.URI -cne $uri -or $d.RegistrationInfo.Source -cne $source -or
+        $d.RegistrationInfo.Description -cne $description -or
+        $d.Principal.UserId -notin @('S-1-5-18','NT AUTHORITY\SYSTEM','SYSTEM') -or
+        $d.Principal.LogonType -ne 5 -or $d.Actions.Count -ne 1) { return $false }
+    $action = $d.Actions.Item(1)
+    return ($action.Type -eq 0 -and $action.Path -ieq $psPath -and
+        $action.Arguments -ceq $repairArguments -and $action.WorkingDirectory -ieq $system)
+}
+try {
+    $system = [Environment]::SystemDirectory
+    $psPath = "$system\WindowsPowerShell\v1.0\powershell.exe"
+    $service = Microsoft.PowerShell.Utility\New-Object -ComObject 'Schedule.Service'
+    $service.Connect()
+    $folder = $service.GetFolder('\')
+    $existing = Find-ExactName
+    if ($null -ne $existing -and !(Owns-Task $existing)) { exit 30 }
+    if (!$enable) {
+        if ($null -ne $existing) {
+            $existing.Enabled = $false
+            $folder.DeleteTask($name, 0)
+        }
+        if ($null -ne (Find-ExactName)) { exit 31 }
+        exit 0
+    }
+    if ($null -ne $existing) {
+        if ($existing.Enabled) { exit 0 }
+        exit 32
+    }
+    $task = $service.NewTask(0)
+    $task.RegistrationInfo.URI = $uri
+    $task.RegistrationInfo.Source = $source
+    $task.RegistrationInfo.Description = $description
+    $task.Principal.UserId = 'S-1-5-18'
+    $task.Principal.LogonType = 5
+    $task.Principal.RunLevel = 1
+    $task.Settings.Enabled = $true
+    $task.Settings.Hidden = $false
+    $task.Settings.AllowDemandStart = $false
+    $task.Settings.DisallowStartIfOnBatteries = $false
+    $task.Settings.StopIfGoingOnBatteries = $false
+    $task.Settings.WakeToRun = $false
+    $task.Settings.StartWhenAvailable = $true
+    $task.Settings.ExecutionTimeLimit = 'PT30S'
+    $task.Settings.MultipleInstances = 2
+    $trigger = $task.Triggers.Create(1)
+    $trigger.StartBoundary = [DateTime]::UtcNow.AddMinutes(1).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
+    $trigger.Repetition.Interval = 'PT5M'
+    $action = $task.Actions.Create(0)
+    $action.Path = $psPath
+    $action.WorkingDirectory = $system
+    $action.Arguments = $repairArguments
+    $sddl = 'O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;AU)'
+    # TASK_CREATE | TASK_DONT_ADD_PRINCIPAL_ACE, never update an existing task.
+    $null = $folder.RegisterTaskDefinition($name, $task, 18, 'S-1-5-18', $null, 5, $sddl)
+    $registered = Find-ExactName
+    if ($null -ne $registered -and $registered.Enabled -and (Owns-Task $registered)) { exit 0 }
+    exit 31
+} catch { exit 31 }
+)ENROLL";
+
+struct ComApartment {
+    HRESULT result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    ~ComApartment() { if (SUCCEEDED(result)) CoUninitialize(); }
+};
+struct Bstr {
+    BSTR value = nullptr;
+    Bstr() = default;
+    explicit Bstr(const wchar_t* input) : value(SysAllocString(input)) {}
+    ~Bstr() { SysFreeString(value); }
+};
+
+std::wstring RepairArguments() {
+    std::wstring stable;
+    for (const wchar_t ch : kRestoreScript) {
+        if (ch != L'\r' && ch != L'\0') stable.push_back(ch);
+    }
+    return Arguments(stable);
+}
+
+bool Equal(BSTR value, const wchar_t* expected, bool ignoreCase = false) {
+    return value && CompareStringOrdinal(value, static_cast<int>(SysStringLen(value)), expected, -1,
+                                         ignoreCase ? TRUE : FALSE) == CSTR_EQUAL;
+}
+
+bool OwnsTask(IRegisteredTask* task) {
+    const auto system = SystemDirectory();
+    const auto args = RepairArguments();
+    if (system.empty() || args.empty()) return false;
+    ComPtr<ITaskDefinition> definition;
+    ComPtr<IRegistrationInfo> info;
+    Bstr uri, source, description;
+    if (FAILED(task->get_Definition(definition.GetAddressOf())) ||
+        FAILED(definition->get_RegistrationInfo(info.GetAddressOf())) ||
+        FAILED(info->get_URI(&uri.value)) || !Equal(uri.value, kTaskUri) ||
+        FAILED(info->get_Source(&source.value)) || !Equal(source.value, kTaskSource) ||
+        FAILED(info->get_Description(&description.value)) || !Equal(description.value, kTaskDescription)) return false;
+    ComPtr<IPrincipal> principal;
+    Bstr user;
+    TASK_LOGON_TYPE logon = TASK_LOGON_NONE;
+    if (FAILED(definition->get_Principal(principal.GetAddressOf())) ||
+        FAILED(principal->get_UserId(&user.value)) ||
+        !(Equal(user.value, L"S-1-5-18", true) || Equal(user.value, L"NT AUTHORITY\\SYSTEM", true) ||
+          Equal(user.value, L"SYSTEM", true)) ||
+        FAILED(principal->get_LogonType(&logon)) || logon != TASK_LOGON_SERVICE_ACCOUNT) return false;
+    ComPtr<IActionCollection> actions;
+    ComPtr<IAction> first;
+    ComPtr<IExecAction> action;
+    LONG count = 0;
+    Bstr path, workingDirectory, arguments;
+    return SUCCEEDED(definition->get_Actions(actions.GetAddressOf())) &&
+        SUCCEEDED(actions->get_Count(&count)) && count == 1 &&
+        SUCCEEDED(actions->get_Item(1, first.GetAddressOf())) && SUCCEEDED(first.As(&action)) &&
+        SUCCEEDED(action->get_Path(&path.value)) && Equal(path.value, SystemPowerShell(system).c_str(), true) &&
+        SUCCEEDED(action->get_WorkingDirectory(&workingDirectory.value)) && Equal(workingDirectory.value, system.c_str(), true) &&
+        SUCCEEDED(action->get_Arguments(&arguments.value)) && Equal(arguments.value, args.c_str());
+}
+}
+
+SettingState ReadStartup() {
+    const auto command = StartupCommand();
+    if (command.empty()) return SettingState::Unavailable;
+    wchar_t actual[261]{};
+    DWORD size = sizeof(actual);
+    const LSTATUS result = RegGetValueW(HKEY_CURRENT_USER, kRunKey, kStartupName, RRF_RT_REG_SZ,
+                                       nullptr, actual, &size);
+    if (result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND) return SettingState::Off;
+    if (result == ERROR_MORE_DATA || result == ERROR_UNSUPPORTED_TYPE) return SettingState::Foreign;
+    if (result != ERROR_SUCCESS) return SettingState::Unavailable;
+    if (size != (command.size() + 1) * sizeof(wchar_t)) return SettingState::Foreign;
+    return CompareStringOrdinal(actual, static_cast<int>(size / sizeof(wchar_t) - 1), command.c_str(),
+                                static_cast<int>(command.size()), TRUE) == CSTR_EQUAL
+        ? SettingState::On : SettingState::Foreign;
+}
+
+bool SetStartup(bool enabled) {
+    const auto status = ReadStartup();
+    const auto desired = enabled ? SettingState::On : SettingState::Off;
+    if (status == desired) return true;
+    if (status != (enabled ? SettingState::Off : SettingState::On)) return false;
+    const auto command = StartupCommand();
+    if (command.empty()) return false;
+    const LSTATUS result = enabled
+        ? RegSetKeyValueW(HKEY_CURRENT_USER, kRunKey, kStartupName, REG_SZ, command.c_str(),
+                          static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)))
+        : RegDeleteKeyValueW(HKEY_CURRENT_USER, kRunKey, kStartupName);
+    return result == ERROR_SUCCESS && ReadStartup() == desired;
+}
+
+SettingState ReadAutoRepair() {
+    ComApartment apartment;
+    if (FAILED(apartment.result)) return SettingState::Unavailable;
+    ComPtr<ITaskService> service;
+    const VARIANT empty{};
+    if (FAILED(CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER,
+                               IID_PPV_ARGS(service.GetAddressOf()))) ||
+        FAILED(service->Connect(empty, empty, empty, empty))) return SettingState::Unavailable;
+    const Bstr root(L"\\");
+    const Bstr name(kTaskName);
+    if (!root.value || !name.value) return SettingState::Unavailable;
+    ComPtr<ITaskFolder> folder;
+    ComPtr<IRegisteredTask> task;
+    if (FAILED(service->GetFolder(root.value, folder.GetAddressOf()))) return SettingState::Unavailable;
+    const HRESULT found = folder->GetTask(name.value, task.GetAddressOf());
+    if (found == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)) return SettingState::Off;
+    if (FAILED(found)) return SettingState::Unavailable;
+    if (!OwnsTask(task.Get())) return SettingState::Foreign;
+    VARIANT_BOOL enabled = VARIANT_FALSE;
+    if (FAILED(task->get_Enabled(&enabled))) return SettingState::Unavailable;
+    return enabled ? SettingState::On : SettingState::Disabled;
+}
+
+DWORD LaunchRepairOperation(HWND window, RepairOperation operation, HANDLE& process) {
+    process = nullptr;
+    const auto system = SystemDirectory();
+    if (system.empty()) return ERROR_PATH_NOT_FOUND;
+    const auto powershell = SystemPowerShell(system);
+    const auto repairArguments = RepairArguments();
+    if (repairArguments.empty()) return ERROR_INVALID_DATA;
+    std::wstring setupArguments;
+    if (operation != RepairOperation::Manual) {
+        // Only fixed literals and the base64 of kRestoreScript enter this script.
+        const auto script = std::wstring(L"$name='") + kTaskName + L"'\n$uri='" + kTaskUri +
+            L"'\n$source='" + kTaskSource + L"'\n$description='" + kTaskDescription +
+            L"'\n$enable=" + (operation == RepairOperation::Enable ? L"$true" : L"$false") +
+            L"\n$repairArguments='" + repairArguments + L"'\n" + kEnrollmentScript;
+        setupArguments = Arguments(script);
+        if (setupArguments.empty()) return ERROR_INVALID_DATA;
+    }
+    SHELLEXECUTEINFOW launch{};
+    launch.cbSize = sizeof(launch);
+    launch.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    launch.hwnd = window;
+    launch.lpVerb = L"runas";
+    launch.lpFile = powershell.c_str();
+    launch.lpParameters = operation == RepairOperation::Manual ? repairArguments.c_str() : setupArguments.c_str();
+    launch.lpDirectory = system.c_str();
+    launch.nShow = SW_HIDE;
+    if (!ShellExecuteExW(&launch)) {
+        const DWORD error = GetLastError();
+        return error ? error : ERROR_GEN_FAILURE;
+    }
+    process = launch.hProcess;
+    return process ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
+}

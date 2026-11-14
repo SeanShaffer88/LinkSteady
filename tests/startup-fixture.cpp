@@ -1,0 +1,35 @@
+#include "../src/maintenance.h"
+#include <objbase.h>
+
+int main() {
+    GUID id{};
+    wchar_t name[100]{};
+    if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, name, 100)) return 1;
+    const auto path = std::wstring(L"Software\\LinkSteady-Startup-Test-") + name;
+    constexpr wchar_t run[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    constexpr wchar_t value[] = L"LinkSteady";
+    HKEY fixture = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, path.c_str(), 0, nullptr, REG_OPTION_VOLATILE,
+                       KEY_ALL_ACCESS, nullptr, &fixture, nullptr) != ERROR_SUCCESS) return 2;
+    int result = 0;
+    if (RegOverridePredefKey(HKEY_CURRENT_USER, fixture) != ERROR_SUCCESS) result = 3;
+    else {
+        HKEY key = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, run, 0, nullptr, REG_OPTION_VOLATILE,
+                           KEY_ALL_ACCESS, nullptr, &key, nullptr) != ERROR_SUCCESS) result = 4;
+        else {
+            constexpr wchar_t foreign[] = L"\"C:\\Foreign App\\Foreign.exe\"";
+            if (ReadStartup() != SettingState::Off || !SetStartup(true) || ReadStartup() != SettingState::On ||
+                !SetStartup(false) || ReadStartup() != SettingState::Off) result = 5;
+            else if (RegSetValueExW(key, value, 0, REG_SZ, reinterpret_cast<const BYTE*>(foreign),
+                                    sizeof(foreign)) != ERROR_SUCCESS) result = 6;
+            else if (ReadStartup() != SettingState::Foreign || SetStartup(true) || SetStartup(false) ||
+                     ReadStartup() != SettingState::Foreign) result = 7;
+            RegCloseKey(key);
+        }
+        if (RegOverridePredefKey(HKEY_CURRENT_USER, nullptr) != ERROR_SUCCESS) return 8;
+    }
+    RegCloseKey(fixture);
+    const LSTATUS cleaned = RegDeleteTreeW(HKEY_CURRENT_USER, path.c_str());
+    return result ? result : cleaned == ERROR_SUCCESS ? 0 : 9;
+}

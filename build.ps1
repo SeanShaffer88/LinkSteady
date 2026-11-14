@@ -1,5 +1,5 @@
 #requires -Version 7.0
-param([string]$VcVarsPath)
+param([string]$VcVarsPath, [switch]$TestStartup)
 $ErrorActionPreference = 'Stop'
 if (-not $VcVarsPath) {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
@@ -33,9 +33,15 @@ try {
     Push-Location -LiteralPath $build
     try {
         & $compiler /nologo /std:c++20 /W4 /WX /O1 /MT /EHsc /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN `
-            "$src\main.cpp" "$src\network.cpp" "$build\resources.res" /Fe:LinkSteady.exe /link `
+            "$src\main.cpp" "$src\network.cpp" "$src\maintenance.cpp" "$build\resources.res" /Fe:LinkSteady.exe /link `
             /SUBSYSTEM:WINDOWS /MACHINE:X64 /MANIFEST:NO /INCREMENTAL:NO /OPT:REF /OPT:ICF `
-            user32.lib shell32.lib iphlpapi.lib wbemuuid.lib ole32.lib oleaut32.lib crypt32.lib
+            user32.lib shell32.lib iphlpapi.lib wbemuuid.lib ole32.lib oleaut32.lib crypt32.lib taskschd.lib advapi32.lib
+        if ($LASTEXITCODE -ne 0 -or !$TestStartup) { exit $LASTEXITCODE }
+        & $compiler /nologo /std:c++20 /W4 /WX /O1 /MT /EHsc /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN `
+            "$PSScriptRoot\tests\startup-fixture.cpp" "$src\maintenance.cpp" /Fe:LinkSteadyStartupFixture.exe /link `
+            /SUBSYSTEM:CONSOLE /MACHINE:X64 /INCREMENTAL:NO user32.lib shell32.lib ole32.lib oleaut32.lib crypt32.lib taskschd.lib advapi32.lib
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & .\LinkSteadyStartupFixture.exe
         exit $LASTEXITCODE
     } finally { Pop-Location }
 } finally { Pop-Location }
