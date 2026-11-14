@@ -4,6 +4,8 @@ Portable Windows x64 tray utility that checks Windows TCP receive auto-tuning an
 
 - **TCP auto-tuning** is the last completed read of the Windows Internet TCP profile. Opening the menu or changing route/interface state prompts a fresh read. Windows manages the receive window automatically when the setting is **Normal**. This is a throughput-related baseline; the app does not measure internet speed or diagnose every possible bottleneck.
 - **IPv4/IPv6 local link** shows the negotiated rates of each family’s lowest metric active default route when it is physical and unambiguous. Actual internet throughput also depends on the ISP, Wi-Fi conditions, VPN, destination, and congestion. Application traffic may use other routes.
+- **Copy local IP address** copies the Windows-selected source address on the lowest-metric active default route, preferring IPv4 and falling back to IPv6. This lookup is local.
+- **Copy public IP address** asks before contacting [ipify](https://www.ipify.org/) over HTTPS, then copies the single IPv4 or IPv6 address returned for that connection. The service sees the connection's public address. LinkSteady uses a direct request, so a network that requires a proxy may prevent the lookup. The app skips copying if the clipboard changed while it waited.
 - **Restore TCP auto-tuning to Normal** is offered only when the local Internet profile is Disabled and no group policy controls it. Confirm the prompt and Windows UAC to proceed. LinkSteady rechecks the original state immediately before changing it and reports success only after reading back Normal. Other settings and profiles are left alone. If you exit while a repair is pending, Windows may finish the operation independently.
 - **Start with Windows** registers this executable for your account’s next sign-in. Windows Startup Apps can independently suppress a registered item. Turn this setting off before moving or removing the executable, then turn it back on from the new location. If already moved, put it back temporarily to clear the stale entry, or remove the `LinkSteady` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` after confirming it points to your old copy.
 - **Automatically repair TCP auto-tuning** enables the machine-wide `\LinkSteady-AutoRepair` scheduled task after administrator approval. It runs independently of the tray. Windows schedules the first check about one minute after enabling, then every five minutes. The task restores only the Disabled, unmanaged Internet profile. Turn it off from the same menu before removing the app. An in-flight repair may finish after removal. To remove the task if the app is gone, identify `LinkSteady-AutoRepair` in Task Scheduler, verify its description and action, then delete it as administrator.
@@ -16,7 +18,7 @@ The **Network repairs** submenu provides three manual troubleshooting actions.
 
 Rizonesoft's [Complete Internet Repair](https://rizonesoft.com/downloads/complete-internet-repair/) inspired this grouping. LinkSteady uses [Windows DNS cache flushing](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/ipconfig), [Windows IP Helper lease renewal](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-iprenewaddress), and the [Windows proxy settings link](https://learn.microsoft.com/windows/uwp/launch-resume/launch-settings-app).
 
-Both optional settings start off. The startup value and the scheduled task are the only persistent app registrations. Status reads run with normal user privileges. The trusted system Windows PowerShell handles elevated operations. The scheduled task keeps its fixed repair code in its definition and uses no project or executable paths. There is no telemetry or network probe traffic. A second launch leaves the tray instance in place.
+Both optional settings start off. The startup value and the scheduled task are the only persistent app registrations. Status reads run with normal user privileges. The trusted system Windows PowerShell handles elevated operations. The scheduled task keeps its fixed repair code in its definition and uses no project or executable paths. The public IP lookup runs only after confirmation. A second launch leaves the tray instance in place.
 
 The Task Scheduler last result is `0x0` after verified repair, `0x14` for an expected skip, `0x15` if the settings provider could not be read, or `0x16` if a change could not be verified. The embedded repair code identifies the installed task. Before upgrading to a version with a new task payload, turn the old task off in the current version and re-enable it in the new version.
 
@@ -41,6 +43,8 @@ Start-Process ./build/LinkSteady.exe -ArgumentList '--check' -Wait -PassThru -Re
     Select-Object ExitCode
 Get-Content ./build/status.txt
 ```
+
+Run the same build with `-TestIp` to check public response parsing offline.
 
 Use `--status` in place of `--check` to include the executable version, diagnostic process ID, scheduled-task lookup and listing results, startup registration, and DHCP renewal eligibility. The read-only command returns 2 if it cannot determine TCP, scheduled-task, or startup status. `0x8000000A` means that check did not run. For example, the root listing is unnecessary when the exact lookup finds the task.
 

@@ -1,5 +1,6 @@
 #include "network.h"
 #include <iphlpapi.h>
+#include <winhttp.h>
 #include <wbemidl.h>
 #include <wrl/client.h>
 #include <cstdint>
@@ -7,6 +8,7 @@
 #include <cstddef>
 #include <memory>
 #include <iterator>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -98,12 +100,12 @@ std::wstring DescribeTcp(TcpStatus status) {
     return levels[status.local];
 }
 
-std::wstring DescribeLink(ADDRESS_FAMILY family) {
-    const std::wstring prefix = family == AF_INET ? L"IPv4 local link: " : L"IPv6 local link: ";
-    PMIB_IPFORWARD_TABLE2 table = nullptr;
-    if (GetIpForwardTable2(family, &table) != NO_ERROR || !table) return prefix + L"unavailable";
+namespace {
+enum class RouteChoice { Unavailable, None, Ambiguous, Found };
 
-    MIB_IF_ROW2 best{};
+RouteChoice FindDefaultAdapter(ADDRESS_FAMILY family, MIB_IF_ROW2& best) {
+    PMIB_IPFORWARD_TABLE2 table = nullptr;
+    if (GetIpForwardTable2(family, &table) != NO_ERROR || !table) return RouteChoice::Unavailable;
     uint64_t metric = std::numeric_limits<uint64_t>::max();
     bool ambiguous = false;
     for (ULONG i = 0; i < table->NumEntries; ++i) {
@@ -127,10 +129,131 @@ std::wstring DescribeLink(ADDRESS_FAMILY family) {
         }
     }
     FreeMibTable(table);
-    if (!best.InterfaceLuid.Value) return prefix + L"no active default route";
-    if (ambiguous) return prefix + L"multiple equal-cost routes";
+    if (!best.InterfaceLuid.Value) return RouteChoice::None;
+    return ambiguous ? RouteChoice::Ambiguous : RouteChoice::Found;
+}
+
+bool IsUsableIp(const SOCKADDR_INET& address) {
+    if (address.si_family == AF_INET) {
+        const auto& ip = address.Ipv4.sin_addr.S_un.S_un_b;
+        return ip.s_b1 != 0 && ip.s_b1 != 127 && ip.s_b1 < 224 &&
+               (ip.s_b1 != 169 || ip.s_b2 != 254);
+    }
+    if (address.si_family != AF_INET6) return false;
+    const auto& ip = address.Ipv6.sin6_addr;
+    return !IN6_IS_ADDR_UNSPECIFIED(&ip) && !IN6_IS_ADDR_LOOPBACK(&ip) &&
+           !IN6_IS_ADDR_LINKLOCAL(&ip) && !IN6_IS_ADDR_MULTICAST(&ip) &&
+           !IN6_IS_ADDR_V4MAPPED(&ip);
+}
+
+std::wstring FormatAddress(const SOCKADDR_INET& address) {
+    wchar_t result[INET6_ADDRSTRLEN]{};
+    const void* raw = address.si_family == AF_INET
+        ? static_cast<const void*>(&address.Ipv4.sin_addr)
+        : static_cast<const void*>(&address.Ipv6.sin6_addr);
+    return InetNtopW(address.si_family, raw, result, std::size(result)) ? result : L"";
+}
+
+std::wstring ReadLocalIpFor(ADDRESS_FAMILY family) {
+    MIB_IF_ROW2 adapter{};
+    if (FindDefaultAdapter(family, adapter) != RouteChoice::Found) return {};
+    auto luid = adapter.InterfaceLuid;
+    SOCKADDR_INET destination{}, source{};
+    destination.si_family = family;
+    // Documentation addresses are route-table inputs only. This sends no traffic.
+    const auto parsed = family == AF_INET
+        ? InetPtonW(AF_INET, L"192.0.2.1", &destination.Ipv4.sin_addr)
+        : InetPtonW(AF_INET6, L"2001:db8::1", &destination.Ipv6.sin6_addr);
+    MIB_IPFORWARD_ROW2 route{};
+    if (parsed != 1 || GetBestRoute2(&luid, 0, nullptr, &destination, 0, &route, &source) != NO_ERROR ||
+        route.InterfaceLuid.Value != luid.Value || !IsUsableIp(source)) return {};
+
+    MIB_UNICASTIPADDRESS_ROW unicast{};
+    InitializeUnicastIpAddressEntry(&unicast);
+    unicast.InterfaceLuid = luid;
+    unicast.Address = source;
+    if (GetUnicastIpAddressEntry(&unicast) != NO_ERROR || unicast.SkipAsSource ||
+        unicast.DadState != IpDadStatePreferred) return {};
+    return FormatAddress(source);
+}
+
+class HttpHandle {
+public:
+    explicit HttpHandle(HINTERNET handle) : handle_(handle) {}
+    ~HttpHandle() { if (handle_) WinHttpCloseHandle(handle_); }
+    HttpHandle(const HttpHandle&) = delete;
+    HttpHandle& operator=(const HttpHandle&) = delete;
+    HINTERNET Get() const { return handle_; }
+private:
+    HINTERNET handle_;
+};
+
+}
+
+std::wstring ParsePublicIpResponse(std::string_view body) {
+    constexpr size_t maxBody = 64;
+    if (body.empty() || body.size() > maxBody) return {};
+    const auto start = body.find_first_not_of(" \t\r\n");
+    const auto end = body.find_last_not_of(" \t\r\n");
+    if (start == std::string_view::npos) return {};
+    const auto value = body.substr(start, end - start + 1);
+    if (value.size() >= INET6_ADDRSTRLEN || value.find_first_not_of("0123456789abcdefABCDEF:.") !=
+        std::string_view::npos) return {};
+    const std::wstring literal(value.begin(), value.end());
+    SOCKADDR_INET address{};
+    address.si_family = AF_INET;
+    if (InetPtonW(AF_INET, literal.c_str(), &address.Ipv4.sin_addr) != 1) {
+        address = {};
+        address.si_family = AF_INET6;
+        if (InetPtonW(AF_INET6, literal.c_str(), &address.Ipv6.sin6_addr) != 1) return {};
+    }
+    return IsUsableIp(address) ? FormatAddress(address) : L"";
+}
+std::wstring DescribeLink(ADDRESS_FAMILY family) {
+    const std::wstring prefix = family == AF_INET ? L"IPv4 local link: " : L"IPv6 local link: ";
+    MIB_IF_ROW2 best{};
+    switch (FindDefaultAdapter(family, best)) {
+    case RouteChoice::Unavailable: return prefix + L"unavailable";
+    case RouteChoice::None: return prefix + L"no active default route";
+    case RouteChoice::Ambiguous: return prefix + L"multiple equal-cost routes";
+    case RouteChoice::Found: break;
+    }
     if (!best.InterfaceAndOperStatusFlags.HardwareInterface) return prefix + L"virtual or tunnel route";
     return prefix + Rate(best.ReceiveLinkSpeed) + L" down / " + Rate(best.TransmitLinkSpeed) + L" up";
+}
+
+std::wstring ReadLocalIp() {
+    auto ipv4 = ReadLocalIpFor(AF_INET);
+    return ipv4.empty() ? ReadLocalIpFor(AF_INET6) : ipv4;
+}
+
+std::wstring ReadPublicIp() {
+    const HttpHandle session(WinHttpOpen(L"LinkSteady", WINHTTP_ACCESS_TYPE_NO_PROXY,
+        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+    if (!session.Get() || !WinHttpSetTimeouts(session.Get(), 3000, 3000, 3000, 3000)) return {};
+    const HttpHandle connection(WinHttpConnect(session.Get(), L"api64.ipify.org", INTERNET_DEFAULT_HTTPS_PORT, 0));
+    if (!connection.Get()) return {};
+    const HttpHandle request(WinHttpOpenRequest(connection.Get(), L"GET", L"/", nullptr,
+        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
+    if (!request.Get()) return {};
+    DWORD disabled = WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS;
+    if (!WinHttpSetOption(request.Get(), WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled)) ||
+        !WinHttpSendRequest(request.Get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(request.Get(), nullptr)) return {};
+    DWORD status = 0, size = sizeof(status);
+    if (!WinHttpQueryHeaders(request.Get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX) || status != HTTP_STATUS_OK) return {};
+
+    char body[65]{};
+    DWORD used = 0;
+    const auto deadline = GetTickCount64() + 3000;
+    while (used < sizeof(body) && GetTickCount64() < deadline) {
+        DWORD received = 0;
+        if (!WinHttpReadData(request.Get(), body + used, static_cast<DWORD>(sizeof(body)) - used, &received)) return {};
+        if (!received) return ParsePublicIpResponse({body, used});
+        used += received;
+    }
+    return {};
 }
 
 namespace {

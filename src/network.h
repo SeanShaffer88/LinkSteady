@@ -3,6 +3,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <string>
+#include <string_view>
 
 struct TcpStatus {
     int local = -1;
@@ -14,6 +15,9 @@ struct TcpStatus {
 TcpStatus ReadTcpStatus();
 std::wstring DescribeTcp(TcpStatus status);
 std::wstring DescribeLink(ADDRESS_FAMILY family);
+std::wstring ReadLocalIp();
+std::wstring ReadPublicIp();
+std::wstring ParsePublicIpResponse(std::string_view body);
 
 struct DhcpTarget {
     unsigned long long luid = 0;

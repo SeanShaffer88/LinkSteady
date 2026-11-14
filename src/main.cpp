@@ -3,6 +3,7 @@
 #include "version.h"
 #include <shellapi.h>
 #include <iphlpapi.h>
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <memory>
@@ -14,8 +15,9 @@ constexpr wchar_t kEnrollmentTitle[] = L"LinkSteady " LINKSTEADY_VERSION_W;
 constexpr wchar_t kClass[] = L"LinkSteady.TrayWindow";
 constexpr UINT kIconId = 1;
 constexpr UINT kTray = WM_APP + 1, kNetwork = WM_APP + 2, kChecked = WM_APP + 3, kRepaired = WM_APP + 4,
-               kLeaseRenewed = WM_APP + 5;
-enum Menu : UINT { Check = 1, Restore, Startup, AutoRepair, NetworkSettings, Exit, FlushDns, RenewDhcp, ProxySettings };
+               kLeaseRenewed = WM_APP + 5, kPublicIpReady = WM_APP + 6;
+enum Menu : UINT { Check = 1, Restore, Startup, AutoRepair, NetworkSettings, Exit, FlushDns, RenewDhcp, ProxySettings,
+                   CopyLocalIp, CopyPublicIp };
 
 struct State {
     NOTIFYICONDATAW icon{};
@@ -30,6 +32,14 @@ struct State {
     bool iconAdded = false, iconV4 = false;
     std::atomic_bool networkQueued{};
 } state;
+
+struct PublicIpLookup {
+    std::atomic_bool pending{};
+    SRWLOCK lock = SRWLOCK_INIT;
+    bool ready = false;
+    DWORD clipboardSequence = 0;
+    std::array<wchar_t, INET6_ADDRSTRLEN> address{};
+} publicIp;
 
 bool OperationPending() {
     return state.repairProcess || state.renewingLease;
@@ -81,6 +91,86 @@ void AddIcon(HWND window) {
 
 void Inform(HWND window, const wchar_t* message, UINT icon = MB_ICONINFORMATION, const wchar_t* title = kTitle) {
     MessageBoxW(window, message, title, MB_OK | icon);
+}
+
+bool CopyIpText(HWND window, const wchar_t* text, DWORD expectedSequence) {
+    const auto bytes = (wcslen(text) + 1) * sizeof(wchar_t);
+    const auto memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!memory) return false;
+    auto* destination = GlobalLock(memory);
+    if (!destination) {
+        GlobalFree(memory);
+        return false;
+    }
+    memcpy(destination, text, bytes);
+    GlobalUnlock(memory);
+
+    bool copied = false;
+    if (OpenClipboard(window)) {
+        if (!expectedSequence || GetClipboardSequenceNumber() == expectedSequence)
+            copied = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, memory) != nullptr;
+        CloseClipboard();
+    }
+    if (!copied) GlobalFree(memory);
+    return copied;
+}
+
+void CopyLocalAddress(HWND window) {
+    const auto address = ReadLocalIp();
+    if (address.empty()) {
+        Inform(window, L"No usable local IP address was found for the default route.", MB_ICONWARNING);
+        return;
+    }
+    if (CopyIpText(window, address.c_str(), 0)) Inform(window, L"Local IP address copied.");
+    else Inform(window, L"Could not copy the local IP address. Try again.", MB_ICONWARNING);
+}
+
+DWORD WINAPI QueryPublicIp(void* context) {
+    const auto address = ReadPublicIp();
+    AcquireSRWLockExclusive(&publicIp.lock);
+    wcscpy_s(publicIp.address.data(), publicIp.address.size(), address.c_str());
+    publicIp.ready = true;
+    if (!PostMessageW(static_cast<HWND>(context), kPublicIpReady, 0, 0)) {
+        publicIp.ready = false;
+        publicIp.pending.store(false);
+    }
+    ReleaseSRWLockExclusive(&publicIp.lock);
+    return 0;
+}
+
+void CopyPublicAddress(HWND window) {
+    if (publicIp.pending.load()) return;
+    if (MessageBoxW(window,
+        L"Look up and copy your public IP address?\n\nLinkSteady will contact api64.ipify.org over HTTPS. "
+        L"The service will see the public IP address of this connection.",
+        kTitle, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
+    publicIp.clipboardSequence = GetClipboardSequenceNumber();
+    publicIp.pending.store(true);
+    if (!QueueUserWorkItem(QueryPublicIp, window, WT_EXECUTELONGFUNCTION)) {
+        publicIp.pending.store(false);
+        Inform(window, L"Could not start the public IP lookup.", MB_ICONWARNING);
+    }
+}
+
+void ReportPublicAddress(HWND window) {
+    AcquireSRWLockExclusive(&publicIp.lock);
+    if (!publicIp.ready) {
+        ReleaseSRWLockExclusive(&publicIp.lock);
+        return;
+    }
+    auto address = publicIp.address;
+    publicIp.ready = false;
+    publicIp.address.fill(0);
+    publicIp.pending.store(false);
+    ReleaseSRWLockExclusive(&publicIp.lock);
+    if (!address.front()) {
+        Inform(window, L"Could not look up the public IP address from ipify.", MB_ICONWARNING);
+        return;
+    }
+    const auto sequence = publicIp.clipboardSequence;
+    if (!sequence || !CopyIpText(window, address.data(), sequence))
+        Inform(window, L"Could not copy the public IP address. The clipboard may have changed or be busy. Try again.", MB_ICONWARNING);
+    else Inform(window, L"Public IP address copied.");
 }
 
 void CALLBACK RepairComplete(void* context, BOOLEAN) {
@@ -302,6 +392,9 @@ void ShowMenu(HWND window, POINT at) {
     AppendMenuW(menu, label, 0, L"Local link rates are not internet speed");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, Check, L"&Check now");
+    AppendMenuW(menu, MF_STRING, CopyLocalIp, L"Copy &local IP address");
+    AppendMenuW(menu, MF_STRING | (publicIp.pending.load() ? MF_GRAYED : MF_ENABLED),
+                CopyPublicIp, L"Copy &public IP address...");
     AppendMenuW(menu, MF_STRING | (state.status.repairable() && !OperationPending() ? MF_ENABLED : MF_GRAYED),
                 Restore, L"&Restore TCP auto-tuning to Normal...");
     AppendSetting(menu, Startup, ReadStartup(), L"&Start with Windows");
@@ -325,6 +418,8 @@ void ShowMenu(HWND window, POINT at) {
     DestroyMenu(menu);
     switch (command) {
     case Check: CheckTcp(window, true); break;
+    case CopyLocalIp: CopyLocalAddress(window); break;
+    case CopyPublicIp: CopyPublicAddress(window); break;
     case Restore: RestoreNormal(window); break;
     case Startup: ToggleStartup(window); break;
     case AutoRepair: ToggleAutoRepair(window); break;
@@ -400,6 +495,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case kRepaired: FinishRepair(window); return 0;
+    case kPublicIpReady: ReportPublicAddress(window); return 0;
     case kLeaseRenewed: ReportLeaseResult(window, lp == 1, static_cast<DWORD>(wp)); return 0;
     case WM_CLOSE:
         ExitTray(window);
