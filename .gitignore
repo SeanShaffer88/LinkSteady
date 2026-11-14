@@ -1,0 +1,9 @@
+/build/
+/out/
+/runs/
+/.vs/
+*.exe
+*.obj
+*.res
+*.pdb
+*.ilk
