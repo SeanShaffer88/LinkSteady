@@ -15,7 +15,7 @@ struct AutoRepairObservation {
 AutoRepairObservation ObserveAutoRepair();
 SettingState ReadAutoRepair();
 
-enum class RepairOperation { Manual, Enable, Disable };
+enum class RepairOperation { Manual, Enable, Disable, FlushDns };
 constexpr bool VerifiedAutoRepairChange(RepairOperation operation, DWORD helperExit, SettingState observed) {
     return helperExit == 0 &&
         ((operation == RepairOperation::Enable && observed == SettingState::On) ||

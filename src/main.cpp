@@ -5,14 +5,17 @@
 #include <iphlpapi.h>
 #include <atomic>
 #include <cstring>
+#include <memory>
+#include <new>
 
 namespace {
 constexpr wchar_t kTitle[] = L"LinkSteady";
 constexpr wchar_t kEnrollmentTitle[] = L"LinkSteady " LINKSTEADY_VERSION_W;
 constexpr wchar_t kClass[] = L"LinkSteady.TrayWindow";
 constexpr UINT kIconId = 1;
-constexpr UINT kTray = WM_APP + 1, kNetwork = WM_APP + 2, kChecked = WM_APP + 3, kRepaired = WM_APP + 4;
-enum Menu : UINT { Check = 1, Restore, Startup, AutoRepair, NetworkSettings, Exit };
+constexpr UINT kTray = WM_APP + 1, kNetwork = WM_APP + 2, kChecked = WM_APP + 3, kRepaired = WM_APP + 4,
+               kLeaseRenewed = WM_APP + 5;
+enum Menu : UINT { Check = 1, Restore, Startup, AutoRepair, NetworkSettings, Exit, FlushDns, RenewDhcp, ProxySettings };
 
 struct State {
     NOTIFYICONDATAW icon{};
@@ -22,10 +25,15 @@ struct State {
     RepairOperation repairOperation = RepairOperation::Manual;
     TcpStatus status;
     bool checking = false, showResult = false, menuOpen = false, recheck = false;
+    bool renewingLease = false;
     bool checkedOnce = false;
     bool iconAdded = false, iconV4 = false;
     std::atomic_bool networkQueued{};
 } state;
+
+bool OperationPending() {
+    return state.repairProcess || state.renewingLease;
+}
 
 DWORD WINAPI QueryTcp(void* context) {
     const auto status = ReadTcpStatus();
@@ -82,7 +90,7 @@ void CALLBACK RepairComplete(void* context, BOOLEAN) {
 void StartOperation(HWND window, RepairOperation operation);
 
 void RestoreNormal(HWND window) {
-    if (!state.status.repairable() || state.repairProcess) return;
+    if (!state.status.repairable() || OperationPending()) return;
     const auto choice = MessageBoxW(window,
         L"Restore the Windows Internet TCP profile from Disabled to Normal?\n\n"
         L"Normal lets Windows adjust the TCP receive window as connections need it. "
@@ -95,7 +103,7 @@ void RestoreNormal(HWND window) {
 }
 
 void StartOperation(HWND window, RepairOperation operation) {
-    if (state.repairProcess) return;
+    if (OperationPending()) return;
     const DWORD error = LaunchRepairOperation(window, operation, state.repairProcess);
     if (error != ERROR_SUCCESS) {
         Inform(window, error == ERROR_CANCELLED ? L"Windows approval was canceled."
@@ -114,7 +122,7 @@ void StartOperation(HWND window, RepairOperation operation) {
 }
 
 void ToggleAutoRepair(HWND window) {
-    if (state.repairProcess) return;
+    if (OperationPending()) return;
     const auto current = ReadAutoRepair();
     if (current != SettingState::On && current != SettingState::Off && current != SettingState::Disabled) return;
     const bool enable = current == SettingState::Off;
@@ -135,6 +143,71 @@ void ToggleStartup(HWND window) {
         Inform(window, L"The Windows startup setting could not be updated.", MB_ICONWARNING);
 }
 
+void FlushDnsCache(HWND window) {
+    if (OperationPending()) return;
+    if (MessageBoxW(window, L"Clear the Windows DNS resolver cache?\n\n"
+                            L"Windows will look up names again as needed. This operation requires administrator approval.",
+                    kTitle, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES)
+        StartOperation(window, RepairOperation::FlushDns);
+}
+
+struct LeaseRequest {
+    HWND window;
+    unsigned long long luid;
+};
+
+DWORD WINAPI RenewLease(void* context) {
+    const std::unique_ptr<LeaseRequest> request(static_cast<LeaseRequest*>(context));
+    const auto result = RenewDhcpLease(request->luid);
+    PostMessageW(request->window, kLeaseRenewed, result.error, result.requested ? 1 : 0);
+    return 0;
+}
+
+void RenewLeaseForConfirmedAdapter(HWND window) {
+    if (OperationPending()) return;
+    const auto target = ReadDhcpTarget();
+    if (!target.luid) {
+        Inform(window, L"Lease renewal requires one connected physical adapter with an IPv4 default route and an active DHCP lease.",
+               MB_ICONWARNING);
+        return;
+    }
+    const auto message = L"Renew the IPv4 DHCP lease for " + target.alias +
+        L"?\n\nThe connection may briefly drop.";
+    if (MessageBoxW(window, message.c_str(), kTitle, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
+    auto* request = new (std::nothrow) LeaseRequest{window, target.luid};
+    state.renewingLease = request && QueueUserWorkItem(RenewLease, request, WT_EXECUTELONGFUNCTION);
+    if (!state.renewingLease) {
+        delete request;
+        Inform(window, L"LinkSteady could not start lease renewal.", MB_ICONWARNING);
+    }
+}
+
+void ReportLeaseResult(HWND window, bool requested, DWORD code) {
+    if (!state.renewingLease) return;
+    state.renewingLease = false;
+    if (requested && code == NO_ERROR) {
+        Inform(window, L"Windows renewed the IPv4 DHCP lease.");
+        return;
+    }
+    if (!requested) {
+        Inform(window, L"The adapter changed or its active DHCP lease could not be confirmed. No renewal was requested.",
+               MB_ICONWARNING);
+        return;
+    }
+    if (code == ERROR_ACCESS_DENIED || code == ERROR_ELEVATION_REQUIRED) {
+        Inform(window, L"Windows denied lease renewal. Exit LinkSteady and reopen it with Run as administrator to retry.",
+               MB_ICONWARNING);
+        return;
+    }
+    const auto message = L"Windows could not renew the IPv4 DHCP lease. Error " + std::to_wstring(code) + L".";
+    Inform(window, message.c_str(), MB_ICONWARNING);
+}
+
+void OpenSettings(HWND window, const wchar_t* uri) {
+    if (reinterpret_cast<INT_PTR>(ShellExecuteW(window, L"open", uri, nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+        Inform(window, L"Windows Settings could not be opened.", MB_ICONWARNING);
+}
+
 void FinishRepair(HWND window) {
     if (!state.repairProcess || WaitForSingleObject(state.repairProcess, 0) != WAIT_OBJECT_0) return;
     DWORD code = MAXDWORD;
@@ -142,6 +215,14 @@ void FinishRepair(HWND window) {
     if (state.repairWait) UnregisterWaitEx(state.repairWait, INVALID_HANDLE_VALUE);
     CloseHandle(state.repairProcess);
     state.repairWait = state.repairProcess = nullptr;
+    if (state.repairOperation == RepairOperation::FlushDns) {
+        if (code == 0) Inform(window, L"Windows cleared its DNS resolver cache.");
+        else {
+            const auto message = L"Windows could not clear the DNS cache. ipconfig exit code " + std::to_wstring(code) + L".";
+            Inform(window, message.c_str(), MB_ICONWARNING);
+        }
+        return;
+    }
     if (state.repairOperation != RepairOperation::Manual) {
         const auto report = ObserveAutoRepair();
         const auto observed = report.state;
@@ -183,8 +264,11 @@ void FinishRepair(HWND window) {
 }
 
 void ExitTray(HWND window) {
-    if (state.repairProcess &&
-        MessageBoxW(window, L"The operation may finish after LinkSteady exits. Exit now?", kTitle,
+    const auto message = state.renewingLease
+        ? L"LinkSteady is waiting for Windows to renew a lease. Exit and stop waiting for the result?"
+        : L"The operation may finish after LinkSteady exits. Exit now?";
+    if (OperationPending() &&
+        MessageBoxW(window, message, kTitle,
                     MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
     DestroyWindow(window);
 }
@@ -218,10 +302,17 @@ void ShowMenu(HWND window, POINT at) {
     AppendMenuW(menu, label, 0, L"Local link rates are not internet speed");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, Check, L"&Check now");
-    AppendMenuW(menu, MF_STRING | (state.status.repairable() && !state.repairProcess ? MF_ENABLED : MF_GRAYED),
+    AppendMenuW(menu, MF_STRING | (state.status.repairable() && !OperationPending() ? MF_ENABLED : MF_GRAYED),
                 Restore, L"&Restore TCP auto-tuning to Normal...");
     AppendSetting(menu, Startup, ReadStartup(), L"&Start with Windows");
-    AppendSetting(menu, AutoRepair, ReadAutoRepair(), L"&Automatically repair TCP auto-tuning...", state.repairProcess != nullptr);
+    AppendSetting(menu, AutoRepair, ReadAutoRepair(), L"&Automatically repair TCP auto-tuning...", OperationPending());
+    if (const HMENU repairs = CreatePopupMenu()) {
+        const UINT actionFlags = MF_STRING | (OperationPending() ? MF_GRAYED : MF_ENABLED);
+        AppendMenuW(repairs, actionFlags, FlushDns, L"&Flush Windows DNS cache...");
+        AppendMenuW(repairs, actionFlags, RenewDhcp, L"&Renew IPv4 DHCP lease...");
+        AppendMenuW(repairs, MF_STRING, ProxySettings, L"Open Windows &proxy settings");
+        if (!AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(repairs), L"Network &repairs")) DestroyMenu(repairs);
+    }
     AppendMenuW(menu, MF_STRING, NetworkSettings, L"Open Windows &network settings");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, Exit, L"E&xit LinkSteady");
@@ -237,11 +328,10 @@ void ShowMenu(HWND window, POINT at) {
     case Restore: RestoreNormal(window); break;
     case Startup: ToggleStartup(window); break;
     case AutoRepair: ToggleAutoRepair(window); break;
-    case NetworkSettings:
-        if (reinterpret_cast<INT_PTR>(ShellExecuteW(window, L"open", L"ms-settings:network-status",
-                                                   nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
-            Inform(window, L"Windows Settings could not be opened.", MB_ICONWARNING);
-        break;
+    case NetworkSettings: OpenSettings(window, L"ms-settings:network-status"); break;
+    case FlushDns: FlushDnsCache(window); break;
+    case RenewDhcp: RenewLeaseForConfirmedAdapter(window); break;
+    case ProxySettings: OpenSettings(window, L"ms-settings:network-proxy"); break;
     case Exit: ExitTray(window); break;
     default: break;
     }
@@ -310,6 +400,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case kRepaired: FinishRepair(window); return 0;
+    case kLeaseRenewed: ReportLeaseResult(window, lp == 1, static_cast<DWORD>(wp)); return 0;
     case WM_CLOSE:
         ExitTray(window);
         return 0;
@@ -356,15 +447,16 @@ int StatusCommand() {
     const auto tcp = ReadTcpStatus();
     const auto task = ObserveAutoRepair();
     const auto startup = ReadStartup();
+    const auto dhcp = ReadDhcpTarget();
     char report[384]{};
     const int length = sprintf_s(report,
         "version=" LINKSTEADY_VERSION "\r\npid=%lu\r\n"
         "task=\\LinkSteady-AutoRepair\r\n"
         "taskState=%s\r\nexactLookup=0x%08lX\r\nrootEnumeration=0x%08lX\r\n"
-        "startup=%s\r\nlocal=%d policy=%d effective=%d\r\n",
+        "startup=%s\r\nlocal=%d policy=%d effective=%d\r\nipv4DhcpRenewal=%s\r\n",
         GetCurrentProcessId(), task.state == SettingState::Off ? "absent" : SettingName(task.state),
         static_cast<unsigned long>(task.exactLookup), static_cast<unsigned long>(task.rootEnumeration),
-        SettingName(startup), tcp.local, tcp.policy, tcp.effective);
+        SettingName(startup), tcp.local, tcp.policy, tcp.effective, dhcp.luid ? "eligible" : "unavailable");
     WriteDiagnostic(report, length);
     return tcp.available() && task.state != SettingState::Unavailable && startup != SettingState::Unavailable ? 0 : 2;
 }
