@@ -8,6 +8,7 @@
 #include <cstring>
 #include <memory>
 #include <new>
+#include <utility>
 
 namespace {
 constexpr wchar_t kTitle[] = L"LinkSteady";
@@ -16,8 +17,9 @@ constexpr wchar_t kClass[] = L"LinkSteady.TrayWindow";
 constexpr UINT kIconId = 1;
 constexpr UINT kTray = WM_APP + 1, kNetwork = WM_APP + 2, kChecked = WM_APP + 3, kRepaired = WM_APP + 4,
                kLeaseRenewed = WM_APP + 5, kPublicIpReady = WM_APP + 6;
+constexpr UINT_PTR kTrafficTimer = 1;
 enum Menu : UINT { Check = 1, Restore, Startup, AutoRepair, NetworkSettings, Exit, FlushDns, RenewDhcp, ProxySettings,
-                   CopyLocalIp, CopyPublicIp };
+                   CopyLocalIp, CopyPublicIp, MeasureTraffic };
 
 struct State {
     NOTIFYICONDATAW icon{};
@@ -31,6 +33,9 @@ struct State {
     bool checkedOnce = false;
     bool iconAdded = false, iconV4 = false;
     std::atomic_bool networkQueued{};
+    std::atomic<ULONG64> networkGeneration{};
+    ULONG64 trafficGeneration = 0;
+    TrafficReading trafficStart;
 } state;
 
 struct PublicIpLookup {
@@ -57,7 +62,8 @@ DWORD WINAPI QueryTcp(void* context) {
 
 void UpdateTip() {
     if (!state.iconAdded) return;
-    const auto tip = !state.checkedOnce ? L"LinkSteady: checking TCP auto-tuning..."
+    const auto tip = state.trafficStart.luid ? L"LinkSteady: measuring adapter traffic..."
+        : !state.checkedOnce ? L"LinkSteady: checking TCP auto-tuning..."
         : std::wstring(L"LinkSteady: TCP auto-tuning ") + DescribeTcp(state.status);
     wcsncpy_s(state.icon.szTip, tip.c_str(), _TRUNCATE);
     const UINT previousFlags = state.icon.uFlags;
@@ -91,6 +97,40 @@ void AddIcon(HWND window) {
 
 void Inform(HWND window, const wchar_t* message, UINT icon = MB_ICONINFORMATION, const wchar_t* title = kTitle) {
     MessageBoxW(window, message, title, MB_OK | icon);
+}
+
+void StartTrafficSample(HWND window) {
+    if (state.trafficStart.luid) return;
+    if (!state.routes || !state.interfaces) {
+        Inform(window, L"Windows network change notifications are unavailable.", MB_ICONWARNING, L"Adapter traffic");
+        return;
+    }
+    const auto generation = state.networkGeneration.load();
+    auto start = ReadTraffic();
+    if (!start.luid || generation != state.networkGeneration.load()) {
+        Inform(window, L"Could not identify a stable default-route adapter. Try again.", MB_ICONWARNING, L"Adapter traffic");
+        return;
+    }
+    if (!SetTimer(window, kTrafficTimer, kTrafficSampleMs, nullptr)) {
+        Inform(window, L"Could not start the five-second sample.", MB_ICONWARNING, L"Adapter traffic");
+        return;
+    }
+    state.trafficGeneration = generation;
+    state.trafficStart = std::move(start);
+    UpdateTip();
+}
+
+void FinishTrafficSample(HWND window) {
+    if (!state.trafficStart.luid) return;
+    KillTimer(window, kTrafficTimer);
+    auto start = std::exchange(state.trafficStart, {});
+    const auto end = ReadTraffic();
+    const auto result = state.trafficGeneration == state.networkGeneration.load()
+        ? DescribeTraffic(start, end) : std::wstring{};
+    UpdateTip();
+    if (result.empty())
+        Inform(window, L"The network, counters, or timing changed during the sample. Try again.", MB_ICONWARNING, L"Adapter traffic");
+    else Inform(window, result.c_str(), MB_ICONINFORMATION, L"Adapter traffic");
 }
 
 bool CopyIpText(HWND window, const wchar_t* text, DWORD expectedSequence) {
@@ -392,6 +432,8 @@ void ShowMenu(HWND window, POINT at) {
     AppendMenuW(menu, label, 0, L"Local link rates are not internet speed");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, Check, L"&Check now");
+    AppendMenuW(menu, MF_STRING | (state.trafficStart.luid ? MF_GRAYED : MF_ENABLED), MeasureTraffic,
+                state.trafficStart.luid ? L"Measuring adapter traffic..." : L"&Measure adapter traffic (5 sec)");
     AppendMenuW(menu, MF_STRING, CopyLocalIp, L"Copy &local IP address");
     AppendMenuW(menu, MF_STRING | (publicIp.pending.load() ? MF_GRAYED : MF_ENABLED),
                 CopyPublicIp, L"Copy &public IP address...");
@@ -418,6 +460,7 @@ void ShowMenu(HWND window, POINT at) {
     DestroyMenu(menu);
     switch (command) {
     case Check: CheckTcp(window, true); break;
+    case MeasureTraffic: StartTrafficSample(window); break;
     case CopyLocalIp: CopyLocalAddress(window); break;
     case CopyPublicIp: CopyPublicAddress(window); break;
     case Restore: RestoreNormal(window); break;
@@ -434,6 +477,7 @@ void ShowMenu(HWND window, POINT at) {
 }
 
 void NotifyNetwork(void* context) {
+    state.networkGeneration.fetch_add(1);
     if (!state.networkQueued.exchange(true) && !PostMessageW(static_cast<HWND>(context), kNetwork, 0, 0))
         state.networkQueued.store(false);
 }
@@ -497,10 +541,14 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
     case kRepaired: FinishRepair(window); return 0;
     case kPublicIpReady: ReportPublicAddress(window); return 0;
     case kLeaseRenewed: ReportLeaseResult(window, lp == 1, static_cast<DWORD>(wp)); return 0;
+    case WM_TIMER:
+        if (wp == kTrafficTimer) FinishTrafficSample(window);
+        return 0;
     case WM_CLOSE:
         ExitTray(window);
         return 0;
     case WM_DESTROY:
+        if (state.trafficStart.luid) KillTimer(window, kTrafficTimer);
         if (state.routes) CancelMibChangeNotify2(state.routes);
         if (state.interfaces) CancelMibChangeNotify2(state.interfaces);
         if (state.repairWait) UnregisterWaitEx(state.repairWait, INVALID_HANDLE_VALUE);

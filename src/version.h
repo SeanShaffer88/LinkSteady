@@ -1,4 +1,4 @@
 #pragma once
-#define LINKSTEADY_VERSION "0.3.1-beta.1"
-#define LINKSTEADY_VERSION_W L"0.3.1-beta.1"
-#define LINKSTEADY_VERSION_NUMBERS 0,3,1,1
+#define LINKSTEADY_VERSION "0.4.0-beta.1"
+#define LINKSTEADY_VERSION_W L"0.4.0-beta.1"
+#define LINKSTEADY_VERSION_NUMBERS 0,4,0,1

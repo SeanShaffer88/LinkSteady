@@ -103,9 +103,10 @@ std::wstring DescribeTcp(TcpStatus status) {
 namespace {
 enum class RouteChoice { Unavailable, None, Ambiguous, Found };
 
-RouteChoice FindDefaultAdapter(ADDRESS_FAMILY family, MIB_IF_ROW2& best) {
+RouteChoice FindDefaultAdapter(ADDRESS_FAMILY family, MIB_IF_ROW2& best, bool requireComplete = false) {
     PMIB_IPFORWARD_TABLE2 table = nullptr;
     if (GetIpForwardTable2(family, &table) != NO_ERROR || !table) return RouteChoice::Unavailable;
+    const std::unique_ptr<MIB_IPFORWARD_TABLE2, decltype(&FreeMibTable)> routes(table, FreeMibTable);
     uint64_t metric = std::numeric_limits<uint64_t>::max();
     bool ambiguous = false;
     for (ULONG i = 0; i < table->NumEntries; ++i) {
@@ -115,10 +116,18 @@ RouteChoice FindDefaultAdapter(ADDRESS_FAMILY family, MIB_IF_ROW2& best) {
         InitializeIpInterfaceEntry(&ip);
         ip.Family = family;
         ip.InterfaceLuid = route.InterfaceLuid;
-        if (GetIpInterfaceEntry(&ip) != NO_ERROR || !ip.Connected) continue;
+        if (GetIpInterfaceEntry(&ip) != NO_ERROR) {
+            if (requireComplete) return RouteChoice::Unavailable;
+            continue;
+        }
+        if (!ip.Connected) continue;
         MIB_IF_ROW2 adapter{};
         adapter.InterfaceLuid = route.InterfaceLuid;
-        if (GetIfEntry2(&adapter) != NO_ERROR || adapter.OperStatus != IfOperStatusUp) continue;
+        if (GetIfEntry2(&adapter) != NO_ERROR) {
+            if (requireComplete) return RouteChoice::Unavailable;
+            continue;
+        }
+        if (adapter.OperStatus != IfOperStatusUp) continue;
         const uint64_t combined = static_cast<uint64_t>(ip.Metric) + route.Metric;
         if (combined < metric) {
             best = adapter;
@@ -128,7 +137,6 @@ RouteChoice FindDefaultAdapter(ADDRESS_FAMILY family, MIB_IF_ROW2& best) {
             ambiguous = true;
         }
     }
-    FreeMibTable(table);
     if (!best.InterfaceLuid.Value) return RouteChoice::None;
     return ambiguous ? RouteChoice::Ambiguous : RouteChoice::Found;
 }
@@ -220,6 +228,44 @@ std::wstring DescribeLink(ADDRESS_FAMILY family) {
     }
     if (!best.InterfaceAndOperStatusFlags.HardwareInterface) return prefix + L"virtual or tunnel route";
     return prefix + Rate(best.ReceiveLinkSpeed) + L" down / " + Rate(best.TransmitLinkSpeed) + L" up";
+}
+
+TrafficReading ReadTraffic() {
+    MIB_IF_ROW2 adapter{};
+    ADDRESS_FAMILY family = AF_INET;
+    auto choice = FindDefaultAdapter(family, adapter, true);
+    if (choice == RouteChoice::None) {
+        family = AF_INET6;
+        choice = FindDefaultAdapter(family, adapter, true);
+    }
+    if (choice != RouteChoice::Found) return {};
+    MIB_IF_ROW2 reading{};
+    reading.InterfaceLuid = adapter.InterfaceLuid;
+    if (GetIfEntry2(&reading) != NO_ERROR || reading.OperStatus != IfOperStatusUp ||
+        reading.InterfaceGuid != adapter.InterfaceGuid) return {};
+    return {family, reading.InterfaceLuid.Value, reading.InterfaceGuid, reading.Alias, GetTickCount64(),
+            reading.InOctets, reading.OutOctets, reading.ReceiveLinkSpeed, reading.TransmitLinkSpeed,
+            reading.InterfaceAndOperStatusFlags.HardwareInterface != 0};
+}
+
+std::wstring DescribeTraffic(const TrafficReading& start, const TrafficReading& end) {
+    if (!start.luid || start.luid != end.luid || start.family != end.family || start.guid != end.guid ||
+        end.tickMs <= start.tickMs || end.receivedBytes < start.receivedBytes || end.sentBytes < start.sentBytes)
+        return {};
+    const auto elapsed = end.tickMs - start.tickMs;
+    // Reject unusually late timer delivery or a sleep that straddled the sample.
+    if (elapsed < kTrafficSampleMs - 100 || elapsed > kTrafficSampleMs + 1000) return {};
+    const auto seconds = static_cast<double>(elapsed) / 1000.0;
+    const auto bitsPerMegabit = 1'000'000.0;
+    const auto rx = static_cast<double>(end.receivedBytes - start.receivedBytes) * 8 / seconds / bitsPerMegabit;
+    const auto tx = static_cast<double>(end.sentBytes - start.sentBytes) * 8 / seconds / bitsPerMegabit;
+    wchar_t rates[160]{};
+    swprintf_s(rates, L"Sample: %.3f seconds\nReceived: %.4g Mbps\nSent: %.4g Mbps", seconds, rx, tx);
+    const auto link = !end.physical ? std::wstring(L"virtual or tunnel adapter")
+        : Rate(end.receiveLink) + L" down / " + Rate(end.transmitLink) + L" up";
+    return (end.alias.empty() ? std::wstring(L"Unnamed adapter") : end.alias) + L" (" +
+        (end.family == AF_INET ? L"IPv4 route" : L"IPv6 route") + L")\n" + rates +
+        L"\nNegotiated link: " + link + L"\n\nMeasures traffic that crossed this adapter during the sample.";
 }
 
 std::wstring ReadLocalIp() {
