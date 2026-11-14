@@ -308,26 +308,33 @@ DWORD LaunchRepairOperation(HWND window, RepairOperation operation, HANDLE& proc
     process = nullptr;
     const auto system = SystemDirectory();
     if (system.empty()) return ERROR_PATH_NOT_FOUND;
-    const auto powershell = SystemPowerShell(system);
-    const auto repairArguments = RepairArguments();
-    if (repairArguments.empty()) return ERROR_INVALID_DATA;
-    std::wstring setupArguments;
-    if (operation != RepairOperation::Manual) {
-        // Only fixed literals and the base64 of kRestoreScript enter this script.
-        const auto script = std::wstring(L"$name='") + kTaskName + L"'\n$uri='" + kTaskUri +
-            L"'\n$source='" + kTaskSource + L"'\n$description='" + kTaskDescription +
-            L"'\n$enable=" + (operation == RepairOperation::Enable ? L"$true" : L"$false") +
-            L"\n$repairArguments='" + repairArguments + L"'\n" + kEnrollmentScript;
-        setupArguments = Arguments(script);
-        if (setupArguments.empty()) return ERROR_INVALID_DATA;
+    std::wstring executable, arguments;
+    if (operation == RepairOperation::FlushDns) {
+        executable = system + L"\\ipconfig.exe";
+        arguments = L"/flushdns";
+    } else {
+        if (operation != RepairOperation::Manual && operation != RepairOperation::Enable &&
+            operation != RepairOperation::Disable) return ERROR_INVALID_PARAMETER;
+        executable = SystemPowerShell(system);
+        arguments = RepairArguments();
+        if (arguments.empty()) return ERROR_INVALID_DATA;
+        if (operation != RepairOperation::Manual) {
+            // Only fixed literals and the base64 of kRestoreScript enter this script.
+            const auto script = std::wstring(L"$name='") + kTaskName + L"'\n$uri='" + kTaskUri +
+                L"'\n$source='" + kTaskSource + L"'\n$description='" + kTaskDescription +
+                L"'\n$enable=" + (operation == RepairOperation::Enable ? L"$true" : L"$false") +
+                L"\n$repairArguments='" + arguments + L"'\n" + kEnrollmentScript;
+            arguments = Arguments(script);
+            if (arguments.empty()) return ERROR_INVALID_DATA;
+        }
     }
     SHELLEXECUTEINFOW launch{};
     launch.cbSize = sizeof(launch);
     launch.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
     launch.hwnd = window;
     launch.lpVerb = L"runas";
-    launch.lpFile = powershell.c_str();
-    launch.lpParameters = operation == RepairOperation::Manual ? repairArguments.c_str() : setupArguments.c_str();
+    launch.lpFile = executable.c_str();
+    launch.lpParameters = arguments.c_str();
     launch.lpDirectory = system.c_str();
     launch.nShow = SW_HIDE;
     if (!ShellExecuteExW(&launch)) {

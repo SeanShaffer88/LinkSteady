@@ -4,6 +4,10 @@
 #include <wrl/client.h>
 #include <cstdint>
 #include <limits>
+#include <cstddef>
+#include <memory>
+#include <iterator>
+#include <vector>
 
 namespace {
 using Microsoft::WRL::ComPtr;
@@ -127,4 +131,95 @@ std::wstring DescribeLink(ADDRESS_FAMILY family) {
     if (ambiguous) return prefix + L"multiple equal-cost routes";
     if (!best.InterfaceAndOperStatusFlags.HardwareInterface) return prefix + L"virtual or tunnel route";
     return prefix + Rate(best.ReceiveLinkSpeed) + L" down / " + Rate(best.TransmitLinkSpeed) + L" up";
+}
+
+namespace {
+unsigned long long FindUniqueDhcpRoute() {
+    PMIB_IPFORWARD_TABLE2 routes = nullptr;
+    if (GetIpForwardTable2(AF_INET, &routes) != NO_ERROR || !routes) return 0;
+    const std::unique_ptr<MIB_IPFORWARD_TABLE2, decltype(&FreeMibTable)> table(routes, FreeMibTable);
+    unsigned long long selected = 0;
+    for (ULONG i = 0; i < table->NumEntries; ++i) {
+        const auto& route = table->Table[i];
+        if (route.DestinationPrefix.PrefixLength) continue;
+        MIB_IPINTERFACE_ROW ip{};
+        InitializeIpInterfaceEntry(&ip);
+        ip.Family = AF_INET;
+        ip.InterfaceLuid = route.InterfaceLuid;
+        if (GetIpInterfaceEntry(&ip) != NO_ERROR) return 0;
+        if (!ip.Connected) continue;
+        if (!route.InterfaceLuid.Value || (selected && selected != route.InterfaceLuid.Value)) return 0;
+        selected = route.InterfaceLuid.Value;
+    }
+    return selected;
+}
+
+// IP Helper returns the required byte count if the adapter list changes.
+constexpr ULONG kMaxAdapterBytes = 1024 * 1024;
+bool ReadAdapterRows(std::vector<std::byte>& buffer) {
+    ULONG size = 15 * 1024;
+    for (int attempt = 0; attempt < 3 && size && size <= kMaxAdapterBytes; ++attempt) {
+        buffer.resize(size);
+        const DWORD result = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+            GAA_FLAG_SKIP_DNS_SERVER, nullptr, reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data()), &size);
+        if (result == NO_ERROR) return true;
+        if (result != ERROR_BUFFER_OVERFLOW) break;
+    }
+    return false;
+}
+}
+
+DhcpTarget ReadDhcpTarget() {
+    const auto target = FindUniqueDhcpRoute();
+    if (!target) return {};
+    MIB_IF_ROW2 row{};
+    row.InterfaceLuid.Value = target;
+    if (GetIfEntry2(&row) != NO_ERROR || row.OperStatus != IfOperStatusUp ||
+        row.MediaConnectState != MediaConnectStateConnected ||
+        !row.InterfaceAndOperStatusFlags.HardwareInterface || !row.Alias[0] ||
+        (row.Type != IF_TYPE_ETHERNET_CSMACD && row.Type != IF_TYPE_IEEE80211)) return {};
+
+    std::vector<std::byte> buffer;
+    if (!ReadAdapterRows(buffer)) return {};
+    for (auto* adapter = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data()); adapter; adapter = adapter->Next) {
+        if (adapter->Luid.Value != target || adapter->IfIndex != row.InterfaceIndex || !adapter->Dhcpv4Enabled) continue;
+        for (auto* address = adapter->FirstUnicastAddress; address; address = address->Next) {
+            if (address->Address.lpSockaddr && address->Address.lpSockaddr->sa_family == AF_INET &&
+                address->PrefixOrigin == IpPrefixOriginDhcp && address->DadState == IpDadStatePreferred)
+                return {target, row.Alias};
+        }
+    }
+    return {};
+}
+
+DhcpRenewalResult RenewDhcpLease(unsigned long long confirmedLuid) {
+    if (!confirmedLuid) return {};
+    NET_LUID luid{};
+    luid.Value = confirmedLuid;
+    NET_IFINDEX index = 0;
+    if (ConvertInterfaceLuidToIndex(&luid, &index) != NO_ERROR || !index) return {};
+    ULONG size = 0;
+    if (GetInterfaceInfo(nullptr, &size) != ERROR_INSUFFICIENT_BUFFER || !size || size > kMaxAdapterBytes)
+        return {};
+    std::vector<std::byte> buffer(size);
+    auto* info = reinterpret_cast<PIP_INTERFACE_INFO>(buffer.data());
+    if (GetInterfaceInfo(info, &size) != NO_ERROR || size > buffer.size() ||
+        size < offsetof(IP_INTERFACE_INFO, Adapter) || info->NumAdapters < 1 ||
+        static_cast<size_t>(info->NumAdapters) >
+            (size - offsetof(IP_INTERFACE_INFO, Adapter)) / sizeof(IP_ADAPTER_INDEX_MAP)) return {};
+    for (LONG i = 0; i < info->NumAdapters; ++i) {
+        auto& map = info->Adapter[i];
+        if (map.Index != index) continue;
+        GUID expected{}, mapped{};
+        const auto nameLength = wcsnlen_s(map.Name, std::size(map.Name));
+        if (nameLength < 38 || nameLength == std::size(map.Name) ||
+            FAILED(CLSIDFromString(map.Name + nameLength - 38, &mapped)) ||
+            ConvertInterfaceLuidToGuid(&luid, &expected) != NO_ERROR || !IsEqualGUID(mapped, expected))
+            return {};
+        NET_LUID current{};
+        if (ReadDhcpTarget().luid != confirmedLuid || ConvertInterfaceIndexToLuid(index, &current) != NO_ERROR ||
+            current.Value != confirmedLuid) return {};
+        return {true, IpRenewAddress(&map)};
+    }
+    return {};
 }

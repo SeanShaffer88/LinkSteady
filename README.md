@@ -8,6 +8,14 @@ Portable Windows x64 tray utility that checks Windows TCP receive auto-tuning an
 - **Start with Windows** registers this executable for your account’s next sign-in. Windows Startup Apps can independently suppress a registered item. Turn this setting off before moving or removing the executable, then turn it back on from the new location. If already moved, put it back temporarily to clear the stale entry, or remove the `LinkSteady` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` after confirming it points to your old copy.
 - **Automatically repair TCP auto-tuning** enables the machine-wide `\LinkSteady-AutoRepair` scheduled task after administrator approval. It runs independently of the tray. Windows schedules the first check about one minute after enabling, then every five minutes. The task restores only the Disabled, unmanaged Internet profile. Turn it off from the same menu before removing the app. An in-flight repair may finish after removal. To remove the task if the app is gone, identify `LinkSteady-AutoRepair` in Task Scheduler, verify its description and action, then delete it as administrator.
 
+The **Network repairs** submenu provides three manual troubleshooting actions.
+
+- **Flush Windows DNS cache** clears cached Windows resolver answers after your confirmation and administrator approval.
+- **Renew IPv4 DHCP lease** asks Windows to renew the active lease for one connected physical Ethernet or Wi-Fi adapter. LinkSteady displays the adapter name for confirmation and rechecks the adapter and default route before making the renewal request. The connection can briefly drop. If Windows denies the request, reopen LinkSteady as administrator and retry. This action is intended for hosts with exactly one eligible connected IPv4 default-route adapter.
+- **Open Windows proxy settings** opens the Windows page where you can inspect or change your proxy configuration.
+
+Rizonesoft's [Complete Internet Repair](https://rizonesoft.com/downloads/complete-internet-repair/) inspired this grouping. LinkSteady uses [Windows DNS cache flushing](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/ipconfig), [Windows IP Helper lease renewal](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-iprenewaddress), and the [Windows proxy settings link](https://learn.microsoft.com/windows/uwp/launch-resume/launch-settings-app).
+
 Both optional settings start off. The startup value and the scheduled task are the only persistent app registrations. Status reads run with normal user privileges. The trusted system Windows PowerShell handles elevated operations. The scheduled task keeps its fixed repair code in its definition and uses no project or executable paths. There is no telemetry or network probe traffic. A second launch leaves the tray instance in place.
 
 The Task Scheduler last result is `0x0` after verified repair, `0x14` for an expected skip, `0x15` if the settings provider could not be read, or `0x16` if a change could not be verified. The embedded repair code identifies the installed task. Before upgrading to a version with a new task payload, turn the old task off in the current version and re-enable it in the new version.
@@ -34,7 +42,7 @@ Start-Process ./build/LinkSteady.exe -ArgumentList '--check' -Wait -PassThru -Re
 Get-Content ./build/status.txt
 ```
 
-Use `--status` in place of `--check` to include the executable version, diagnostic process ID, scheduled-task lookup and listing results, and startup registration. The read-only command returns 2 if a result is unavailable. `0x8000000A` means that check did not run. For example, the root listing is unnecessary when the exact lookup finds the task.
+Use `--status` in place of `--check` to include the executable version, diagnostic process ID, scheduled-task lookup and listing results, startup registration, and DHCP renewal eligibility. The read-only command returns 2 if it cannot determine TCP, scheduled-task, or startup status. `0x8000000A` means that check did not run. For example, the root listing is unnecessary when the exact lookup finds the task.
 
 The diagnostic returns 0 if the provider furnished a valid tuple, 2 if unavailable, or 64 for unknown arguments. A typical tuple is `local=3 policy=254 effective=0` (Normal, policy unconfigured, local value in effect). The executable is unsigned. The menu window class is `LinkSteady.TrayWindow`, its native tray callback is `WM_APP+1`, and the icon ID is 1.
 

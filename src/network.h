@@ -14,3 +14,14 @@ struct TcpStatus {
 TcpStatus ReadTcpStatus();
 std::wstring DescribeTcp(TcpStatus status);
 std::wstring DescribeLink(ADDRESS_FAMILY family);
+
+struct DhcpTarget {
+    unsigned long long luid = 0;
+    std::wstring alias;
+};
+DhcpTarget ReadDhcpTarget();
+struct DhcpRenewalResult {
+    bool requested = false;
+    DWORD error = ERROR_NOT_FOUND;
+};
+DhcpRenewalResult RenewDhcpLease(unsigned long long confirmedLuid);
