@@ -1,4 +1,4 @@
-# LinkSteady beta specification
+# LinkSteady specification
 
 Deliver a portable native Windows x64 tray utility using MSVC, Windows SDK and the static C++ runtime. Offer monitoring at normal user privilege. Keep optional Windows registrations off until selected explicitly.
 
