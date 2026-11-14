@@ -1,23 +1,23 @@
 #include "network.h"
+#include "maintenance.h"
 #include <shellapi.h>
 #include <iphlpapi.h>
-#include <wincrypt.h>
 #include <atomic>
 #include <cstring>
-#include <iterator>
 
 namespace {
 constexpr wchar_t kTitle[] = L"LinkSteady";
 constexpr wchar_t kClass[] = L"LinkSteady.TrayWindow";
 constexpr UINT kIconId = 1;
 constexpr UINT kTray = WM_APP + 1, kNetwork = WM_APP + 2, kChecked = WM_APP + 3, kRepaired = WM_APP + 4;
-enum Menu : UINT { Check = 1, Restore, NetworkSettings, Exit };
+enum Menu : UINT { Check = 1, Restore, Startup, AutoRepair, NetworkSettings, Exit };
 
 struct State {
     NOTIFYICONDATAW icon{};
     UINT taskbarCreated = 0;
     HANDLE routes = nullptr, interfaces = nullptr;
     HANDLE repairProcess = nullptr, repairWait = nullptr;
+    RepairOperation repairOperation = RepairOperation::Manual;
     TcpStatus status;
     bool checking = false, showResult = false, menuOpen = false, recheck = false;
     bool checkedOnce = false;
@@ -73,31 +73,11 @@ void Inform(HWND window, const wchar_t* message, UINT icon = MB_ICONINFORMATION)
     MessageBoxW(window, message, kTitle, MB_OK | icon);
 }
 
-// Only this embedded operation can be passed to the elevated system executable.
-constexpr wchar_t kRestoreScript[] = LR"PS(
-$ErrorActionPreference = 'Stop'
-$env:PSModulePath = "$PSHOME\Modules"
-try {
-    Microsoft.PowerShell.Core\Import-Module -Name "$PSHOME\Modules\CimCmdlets\CimCmdlets.psd1" -ErrorAction Stop
-    $filter = "SettingName = 'Internet'"
-    $before = @(CimCmdlets\Get-CimInstance -Namespace 'root/StandardCimv2' -ClassName 'MSFT_NetTCPSetting' -Filter $filter -OperationTimeoutSec 10)
-    if ($before.Count -ne 1 -or $before[0].AutoTuningLevelLocal -isnot [byte] -or
-        $before[0].AutoTuningLevelGroupPolicy -isnot [byte] -or $before[0].AutoTuningLevelEffective -isnot [byte] -or
-        $before[0].AutoTuningLevelLocal -ne 0 -or $before[0].AutoTuningLevelGroupPolicy -ne 254 -or
-        $before[0].AutoTuningLevelEffective -ne 0) { exit 20 }
-} catch { exit 21 }
-try {
-    CimCmdlets\Set-CimInstance -InputObject $before[0] -Property @{AutoTuningLevelLocal=[byte]3} -OperationTimeoutSec 10
-    $after = @(CimCmdlets\Get-CimInstance -Namespace 'root/StandardCimv2' -ClassName 'MSFT_NetTCPSetting' -Filter $filter -OperationTimeoutSec 10)
-    if ($after.Count -eq 1 -and $after[0].AutoTuningLevelLocal -eq 3 -and
-        $after[0].AutoTuningLevelGroupPolicy -eq 254 -and $after[0].AutoTuningLevelEffective -eq 0) { exit 0 }
-} catch {}
-exit 22
-)PS";
-
 void CALLBACK RepairComplete(void* context, BOOLEAN) {
     PostMessageW(static_cast<HWND>(context), kRepaired, 0, 0);
 }
+
+void StartOperation(HWND window, RepairOperation operation);
 
 void RestoreNormal(HWND window) {
     if (!state.status.repairable() || state.repairProcess) return;
@@ -109,57 +89,48 @@ void RestoreNormal(HWND window) {
         kTitle, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
     if (choice != IDYES) return;
 
-    wchar_t sys[MAX_PATH]{};
-    const UINT length = GetSystemDirectoryW(sys, static_cast<UINT>(std::size(sys)));
-    if (!length || length >= std::size(sys)) {
-        Inform(window, L"The Windows system directory could not be found.", MB_ICONWARNING);
+    StartOperation(window, RepairOperation::Manual);
+}
+
+void StartOperation(HWND window, RepairOperation operation) {
+    if (state.repairProcess) return;
+    const DWORD error = LaunchRepairOperation(window, operation, state.repairProcess);
+    if (error != ERROR_SUCCESS) {
+        Inform(window, error == ERROR_CANCELLED ? L"Windows approval was canceled."
+            : L"Windows could not start the operation.", MB_ICONWARNING);
         return;
     }
-    const auto powerShell = std::wstring(sys) + L"\\WindowsPowerShell\\v1.0\\powershell.exe";
-    constexpr auto flags = CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF;
-    const auto* bytes = reinterpret_cast<const BYTE*>(kRestoreScript);
-    constexpr DWORD size = sizeof(kRestoreScript) - sizeof(wchar_t);
-    DWORD chars = 0;
-    if (!CryptBinaryToStringW(bytes, size, flags, nullptr, &chars) || !chars) {
-        Inform(window, L"The repair command could not be prepared.", MB_ICONWARNING);
-        return;
-    }
-    std::wstring encoded(chars, L'\0');
-    if (!CryptBinaryToStringW(bytes, size, flags, encoded.data(), &chars)) {
-        Inform(window, L"The repair command could not be prepared.", MB_ICONWARNING);
-        return;
-    }
-    const auto args = std::wstring(L"-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ") + encoded.c_str();
-    SHELLEXECUTEINFOW launch{};
-    launch.cbSize = sizeof(launch);
-    launch.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
-    launch.hwnd = window;
-    launch.lpVerb = L"runas";
-    launch.lpFile = powerShell.c_str();
-    launch.lpParameters = args.c_str();
-    launch.lpDirectory = sys;
-    launch.nShow = SW_HIDE;
-    if (!ShellExecuteExW(&launch)) {
-        const DWORD error = GetLastError();
-        Inform(window, error == ERROR_CANCELLED ? L"Repair canceled. No change was requested."
-                                                 : L"Windows could not start the repair.", MB_ICONWARNING);
-        return;
-    }
-    if (!launch.hProcess) {
-        Inform(window, L"Windows did not provide a repair result. Use Check now to inspect the current setting.",
-               MB_ICONWARNING);
-        CheckTcp(window, false);
-        return;
-    }
-    state.repairProcess = launch.hProcess;
+    state.repairOperation = operation;
     if (!RegisterWaitForSingleObject(&state.repairWait, state.repairProcess, RepairComplete, window,
                                      INFINITE, WT_EXECUTEONLYONCE)) {
         CloseHandle(state.repairProcess);
         state.repairProcess = nullptr;
-        Inform(window, L"The repair result could not be tracked. Use Check now to inspect the current setting.",
+        Inform(window, L"Windows started the operation, but LinkSteady could not track its result. Reopen the menu to check its status.",
                MB_ICONWARNING);
         CheckTcp(window, false);
     }
+}
+
+void ToggleAutoRepair(HWND window) {
+    if (state.repairProcess) return;
+    const auto current = ReadAutoRepair();
+    if (current != SettingState::On && current != SettingState::Off && current != SettingState::Disabled) return;
+    const bool enable = current == SettingState::Off;
+    const auto message = enable
+        ? L"Enable automatic TCP repair for this PC?\n\nWindows will start checking in about one minute and then every five minutes. "
+          L"The scheduled task can restore Disabled to Normal for the Internet TCP profile when Windows policy allows it. "
+          L"It keeps running after you exit LinkSteady. Turn it off here before removing the app.\n\n"
+          L"Enabling it requires administrator approval."
+        : L"Remove LinkSteady's automatic TCP repair task from this PC?\n\n"
+          L"A check already running may finish. Removing the task requires administrator approval.";
+    if (MessageBoxW(window, message, kTitle, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES)
+        StartOperation(window, enable ? RepairOperation::Enable : RepairOperation::Disable);
+}
+
+void ToggleStartup(HWND window) {
+    const auto current = ReadStartup();
+    if ((current != SettingState::On && current != SettingState::Off) || !SetStartup(current == SettingState::Off))
+        Inform(window, L"The Windows startup setting could not be updated.", MB_ICONWARNING);
 }
 
 void FinishRepair(HWND window) {
@@ -169,6 +140,19 @@ void FinishRepair(HWND window) {
     if (state.repairWait) UnregisterWaitEx(state.repairWait, INVALID_HANDLE_VALUE);
     CloseHandle(state.repairProcess);
     state.repairWait = state.repairProcess = nullptr;
+    if (state.repairOperation != RepairOperation::Manual) {
+        if (code == 0) {
+            Inform(window, state.repairOperation == RepairOperation::Enable
+                ? L"Automatic TCP repair is enabled for this PC."
+                : L"The automatic TCP repair task was removed.");
+        } else if (code == 30) {
+            Inform(window, L"A task with the same name already exists and was left in place.", MB_ICONWARNING);
+        } else {
+            Inform(window, L"Windows could not verify the automatic TCP repair setting. Reopen the menu to check its status.",
+                   MB_ICONWARNING);
+        }
+        return;
+    }
     state.status = {};
     state.checkedOnce = false;
     state.recheck = state.checking;
@@ -184,9 +168,20 @@ void FinishRepair(HWND window) {
 
 void ExitTray(HWND window) {
     if (state.repairProcess &&
-        MessageBoxW(window, L"The repair may finish after LinkSteady exits. Exit now?", kTitle,
+        MessageBoxW(window, L"The operation may finish after LinkSteady exits. Exit now?", kTitle,
                     MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
     DestroyWindow(window);
+}
+
+void AppendSetting(HMENU menu, UINT command, SettingState status, const wchar_t* name, bool busy = false) {
+    const auto text = std::wstring(name) +
+        (status == SettingState::Foreign ? L" (name already in use)" :
+         status == SettingState::Unavailable ? L" (unavailable)" :
+         status == SettingState::Disabled ? L" (disabled in Task Scheduler, remove...)" : L"");
+    const UINT checked = status == SettingState::On ? MF_CHECKED : MF_UNCHECKED;
+    const UINT availability = busy || status == SettingState::Foreign || status == SettingState::Unavailable
+        ? MF_GRAYED : MF_ENABLED;
+    AppendMenuW(menu, MF_STRING | checked | availability, command, text.c_str());
 }
 
 void ShowMenu(HWND window, POINT at) {
@@ -209,6 +204,8 @@ void ShowMenu(HWND window, POINT at) {
     AppendMenuW(menu, MF_STRING, Check, L"&Check now");
     AppendMenuW(menu, MF_STRING | (state.status.repairable() && !state.repairProcess ? MF_ENABLED : MF_GRAYED),
                 Restore, L"&Restore TCP auto-tuning to Normal...");
+    AppendSetting(menu, Startup, ReadStartup(), L"&Start with Windows");
+    AppendSetting(menu, AutoRepair, ReadAutoRepair(), L"&Automatically repair TCP auto-tuning...", state.repairProcess != nullptr);
     AppendMenuW(menu, MF_STRING, NetworkSettings, L"Open Windows &network settings");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, Exit, L"E&xit LinkSteady");
@@ -222,6 +219,8 @@ void ShowMenu(HWND window, POINT at) {
     switch (command) {
     case Check: CheckTcp(window, true); break;
     case Restore: RestoreNormal(window); break;
+    case Startup: ToggleStartup(window); break;
+    case AutoRepair: ToggleAutoRepair(window); break;
     case NetworkSettings:
         if (reinterpret_cast<INT_PTR>(ShellExecuteW(window, L"open", L"ms-settings:network-status",
                                                    nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
