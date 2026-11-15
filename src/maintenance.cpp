@@ -220,7 +220,7 @@ SettingState ReadStartup() {
     if (command.empty()) return SettingState::Unavailable;
     wchar_t actual[261]{};
     DWORD size = sizeof(actual);
-    const LSTATUS result = RegGetValueW(HKEY_CURRENT_USER, kRunKey, kStartupName, RRF_RT_REG_SZ,
+    const LSTATUS result = RegGetValueW(HKEY_CURRENT_USER, kRunKey, kStartupName, RRF_RT_REG_SZ | RRF_NOEXPAND,
                                        nullptr, actual, &size);
     if (result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND) return SettingState::Off;
     if (result == ERROR_MORE_DATA || result == ERROR_UNSUPPORTED_TYPE) return SettingState::Foreign;

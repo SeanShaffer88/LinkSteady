@@ -34,6 +34,20 @@ int main() {
                                     sizeof(foreign)) != ERROR_SUCCESS) result = 6;
             else if (ReadStartup() != SettingState::Foreign || SetStartup(true) || SetStartup(false) ||
                      ReadStartup() != SettingState::Foreign) result = 7;
+            else {
+                wchar_t executable[MAX_PATH]{};
+                const DWORD length = GetModuleFileNameW(nullptr, executable, MAX_PATH);
+                if (!length || length == MAX_PATH) result = 10;
+                else {
+                    const auto matching = std::wstring(L"\"") + executable + L"\"";
+                    if (RegSetValueExW(key, value, 0, REG_EXPAND_SZ,
+                                       reinterpret_cast<const BYTE*>(matching.c_str()),
+                                       static_cast<DWORD>((matching.size() + 1) * sizeof(wchar_t))) != ERROR_SUCCESS) {
+                        result = 11;
+                    } else if (ReadStartup() != SettingState::Foreign || SetStartup(true) || SetStartup(false) ||
+                               ReadStartup() != SettingState::Foreign) result = 12;
+                }
+            }
             RegCloseKey(key);
         }
         if (RegOverridePredefKey(HKEY_CURRENT_USER, nullptr) != ERROR_SUCCESS) return 8;
