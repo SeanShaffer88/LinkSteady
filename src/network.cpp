@@ -1,17 +1,20 @@
 #include "network.h"
 #include <iphlpapi.h>
 #include <icmpapi.h>
-#include <wlanapi.h>
 #include <ipexport.h>
 #include <winhttp.h>
 #include <wbemidl.h>
 #include <wrl/client.h>
+#include <roapi.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Networking.Connectivity.h>
 #include <cstdint>
 #include <limits>
 #include <cstddef>
 #include <memory>
 #include <iterator>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -409,31 +412,36 @@ DWORD CheckHttps(DWORD& status) {
 }
 
 std::wstring ReadWifiName(const GUID& adapter) {
-    DWORD version = 0;
-    HANDLE client = nullptr;
-    if (WlanOpenHandle(2, nullptr, &version, &client) != ERROR_SUCCESS) return {};
-    DWORD size = 0;
-    void* data = nullptr;
-    const auto status = WlanQueryInterface(client, &adapter, wlan_intf_opcode_current_connection,
-        nullptr, &size, &data, nullptr);
-    const std::unique_ptr<void, decltype(&WlanFreeMemory)> attributes(data, WlanFreeMemory);
-    WlanCloseHandle(client, nullptr);
-    if (status != ERROR_SUCCESS || !data || size < sizeof(WLAN_CONNECTION_ATTRIBUTES)) return {};
-    const auto& connection = *static_cast<const WLAN_CONNECTION_ATTRIBUTES*>(data);
-    const auto& ssid = connection.wlanAssociationAttributes.dot11Ssid;
-    if (connection.isState != wlan_interface_state_connected ||
-        !ssid.uSSIDLength || ssid.uSSIDLength > sizeof(ssid.ucSSID)) return {};
-    wchar_t decoded[DOT11_SSID_MAX_LENGTH]{};
-    const auto count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, reinterpret_cast<const char*>(ssid.ucSSID),
-        static_cast<int>(ssid.uSSIDLength), decoded, static_cast<int>(std::size(decoded)));
-    if (count) return {decoded, static_cast<size_t>(count)};
-    std::wstring escaped;
-    for (ULONG i = 0; i < ssid.uSSIDLength; ++i) {
-        wchar_t byte[5]{};
-        swprintf_s(byte, L"\\x%02X", static_cast<unsigned int>(ssid.ucSSID[i]));
-        escaped += byte;
+    using namespace winrt::Windows::Networking::Connectivity;
+    const struct Apartment {
+        HRESULT result;
+        Apartment() : result(RoInitialize(RO_INIT_SINGLETHREADED)) {
+            if (result == RPC_E_CHANGED_MODE) result = RoInitialize(RO_INIT_MULTITHREADED);
+        }
+        ~Apartment() { if (SUCCEEDED(result)) RoUninitialize(); }
+    } apartment;
+    if (FAILED(apartment.result)) return {};
+    const auto readConnectedName = [&adapter](const ConnectionProfile& profile) -> winrt::hstring {
+        if (!profile || !profile.IsWlanConnectionProfile() ||
+            profile.GetNetworkConnectivityLevel() == NetworkConnectivityLevel::None) return {};
+        const auto networkAdapter = profile.NetworkAdapter();
+        if (!networkAdapter || networkAdapter.NetworkAdapterId() != winrt::guid{adapter}) return {};
+        const auto wlan = profile.WlanConnectionProfileDetails();
+        return wlan ? wlan.GetConnectedSsid() : winrt::hstring{};
+    };
+    try {
+        auto name = readConnectedName(NetworkInformation::GetInternetConnectionProfile());
+        if (!name.empty()) return {name.data(), name.size()};
+        for (const auto& profile : NetworkInformation::GetConnectionProfiles()) {
+            auto candidate = readConnectedName(profile);
+            if (candidate.empty()) continue;
+            if (!name.empty() && name != candidate) return {};
+            name = std::move(candidate);
+        }
+        return name.empty() ? std::wstring{} : std::wstring{name.data(), name.size()};
+    } catch (const winrt::hresult_error&) {
+        return {};
     }
-    return escaped;
 }
 
 std::wstring DescribeRoute(const wchar_t* family, const RouteSummary& route) {

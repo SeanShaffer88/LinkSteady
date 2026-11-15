@@ -33,7 +33,7 @@ try {
     Push-Location -LiteralPath $build
     try {
         $networkLibraries = @('iphlpapi.lib', 'wbemuuid.lib', 'ole32.lib', 'oleaut32.lib', 'ws2_32.lib',
-            'winhttp.lib', 'wlanapi.lib')
+            'winhttp.lib', 'windowsapp.lib')
         & $compiler /nologo /std:c++20 /W4 /WX /O1 /MT /EHsc /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN `
             "$src\main.cpp" "$src\network.cpp" "$src\maintenance.cpp" "$build\resources.res" /Fe:LinkSteady.exe /link `
             /SUBSYSTEM:WINDOWS /MACHINE:X64 /MANIFEST:NO /INCREMENTAL:NO /OPT:REF /OPT:ICF `
