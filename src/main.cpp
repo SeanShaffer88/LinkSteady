@@ -284,8 +284,7 @@ void ReportConnectionCheck(HWND window) {
 void CopyConnectionDiagnostics(HWND window) {
     const auto choice = MessageBoxW(window,
         L"Include local IP addresses and the Wi-Fi network name?\n\n"
-        L"Yes: Include available network details. A local adapter address may be publicly routable. "
-        L"Windows may ask for location access to read the Wi-Fi name.\n"
+        L"Yes: Include available network details. A local adapter address may be publicly routable.\n"
         L"No: Copy diagnostics with these fields omitted.",
         L"Copy Diagnostics", MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2);
     if ((choice != IDYES && choice != IDNO) || !IsWindow(window)) return;
