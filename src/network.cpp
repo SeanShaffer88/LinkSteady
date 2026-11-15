@@ -1,5 +1,8 @@
 #include "network.h"
 #include <iphlpapi.h>
+#include <icmpapi.h>
+#include <wlanapi.h>
+#include <ipexport.h>
 #include <winhttp.h>
 #include <wbemidl.h>
 #include <wrl/client.h>
@@ -101,9 +104,10 @@ std::wstring DescribeTcp(TcpStatus status) {
 }
 
 namespace {
-enum class RouteChoice { Unavailable, None, Ambiguous, Found };
+using RouteChoice = DefaultRoute;
 
-RouteChoice FindDefaultAdapter(ADDRESS_FAMILY family, MIB_IF_ROW2& best, bool requireComplete = false) {
+RouteChoice FindDefaultAdapter(ADDRESS_FAMILY family, MIB_IF_ROW2& best, bool requireComplete = false,
+                               IN_ADDR* ipv4NextHop = nullptr) {
     PMIB_IPFORWARD_TABLE2 table = nullptr;
     if (GetIpForwardTable2(family, &table) != NO_ERROR || !table) return RouteChoice::Unavailable;
     const std::unique_ptr<MIB_IPFORWARD_TABLE2, decltype(&FreeMibTable)> routes(table, FreeMibTable);
@@ -133,7 +137,9 @@ RouteChoice FindDefaultAdapter(ADDRESS_FAMILY family, MIB_IF_ROW2& best, bool re
             best = adapter;
             metric = combined;
             ambiguous = false;
-        } else if (combined == metric && adapter.InterfaceLuid.Value != best.InterfaceLuid.Value) {
+            if (ipv4NextHop) *ipv4NextHop = route.NextHop.Ipv4.sin_addr;
+        } else if (combined == metric && (adapter.InterfaceLuid.Value != best.InterfaceLuid.Value ||
+                   (ipv4NextHop && ipv4NextHop->s_addr != route.NextHop.Ipv4.sin_addr.s_addr))) {
             ambiguous = true;
         }
     }
@@ -162,27 +168,35 @@ std::wstring FormatAddress(const SOCKADDR_INET& address) {
     return InetNtopW(address.si_family, raw, result, std::size(result)) ? result : L"";
 }
 
-std::wstring ReadLocalIpFor(ADDRESS_FAMILY family) {
-    MIB_IF_ROW2 adapter{};
-    if (FindDefaultAdapter(family, adapter) != RouteChoice::Found) return {};
+bool ResolveSourceAddress(ADDRESS_FAMILY family, const MIB_IF_ROW2& adapter,
+                          const SOCKADDR_INET& destination, SOCKADDR_INET& source) {
     auto luid = adapter.InterfaceLuid;
+    MIB_IPFORWARD_ROW2 route{};
+    if (GetBestRoute2(&luid, 0, nullptr, &destination, 0, &route, &source) != NO_ERROR ||
+        route.InterfaceLuid.Value != luid.Value || !IsUsableIp(source)) return false;
+    MIB_UNICASTIPADDRESS_ROW unicast{};
+    InitializeUnicastIpAddressEntry(&unicast);
+    unicast.InterfaceLuid = luid;
+    unicast.Address = source;
+    return GetUnicastIpAddressEntry(&unicast) == NO_ERROR && !unicast.SkipAsSource &&
+           unicast.DadState == IpDadStatePreferred && source.si_family == family;
+}
+
+std::wstring ReadLocalIpFor(ADDRESS_FAMILY family, const MIB_IF_ROW2& adapter) {
     SOCKADDR_INET destination{}, source{};
     destination.si_family = family;
     // Documentation addresses are route-table inputs only. This sends no traffic.
     const auto parsed = family == AF_INET
         ? InetPtonW(AF_INET, L"192.0.2.1", &destination.Ipv4.sin_addr)
         : InetPtonW(AF_INET6, L"2001:db8::1", &destination.Ipv6.sin6_addr);
-    MIB_IPFORWARD_ROW2 route{};
-    if (parsed != 1 || GetBestRoute2(&luid, 0, nullptr, &destination, 0, &route, &source) != NO_ERROR ||
-        route.InterfaceLuid.Value != luid.Value || !IsUsableIp(source)) return {};
+    return parsed == 1 && ResolveSourceAddress(family, adapter, destination, source)
+        ? FormatAddress(source) : std::wstring{};
+}
 
-    MIB_UNICASTIPADDRESS_ROW unicast{};
-    InitializeUnicastIpAddressEntry(&unicast);
-    unicast.InterfaceLuid = luid;
-    unicast.Address = source;
-    if (GetUnicastIpAddressEntry(&unicast) != NO_ERROR || unicast.SkipAsSource ||
-        unicast.DadState != IpDadStatePreferred) return {};
-    return FormatAddress(source);
+std::wstring ReadLocalIpFor(ADDRESS_FAMILY family) {
+    MIB_IF_ROW2 adapter{};
+    return FindDefaultAdapter(family, adapter) == RouteChoice::Found
+        ? ReadLocalIpFor(family, adapter) : std::wstring{};
 }
 
 class HttpHandle {
@@ -195,6 +209,11 @@ public:
 private:
     HINTERNET handle_;
 };
+
+bool DisableHttpFeatures(HINTERNET request) {
+    DWORD disabled = WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS;
+    return WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled)) != FALSE;
+}
 
 }
 
@@ -282,8 +301,7 @@ std::wstring ReadPublicIp() {
     const HttpHandle request(WinHttpOpenRequest(connection.Get(), L"GET", L"/", nullptr,
         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
     if (!request.Get()) return {};
-    DWORD disabled = WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS;
-    if (!WinHttpSetOption(request.Get(), WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled)) ||
+    if (!DisableHttpFeatures(request.Get()) ||
         !WinHttpSendRequest(request.Get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
         !WinHttpReceiveResponse(request.Get(), nullptr)) return {};
     DWORD status = 0, size = sizeof(status);
@@ -300,6 +318,229 @@ std::wstring ReadPublicIp() {
         used += received;
     }
     return {};
+}
+
+namespace {
+RouteSummary SummarizeRoute(RouteChoice choice, const MIB_IF_ROW2& adapter) {
+    if (choice != RouteChoice::Found) return {choice};
+    const auto medium = !adapter.InterfaceAndOperStatusFlags.HardwareInterface ? LinkMedium::Virtual
+        : adapter.Type == IF_TYPE_IEEE80211 ? LinkMedium::WiFi
+        : adapter.Type == IF_TYPE_ETHERNET_CSMACD ? LinkMedium::Ethernet : LinkMedium::Other;
+    return {choice, medium, adapter.ReceiveLinkSpeed, adapter.TransmitLinkSpeed};
+}
+
+GatewayCheck ProbeGateway(RouteChoice choice, const MIB_IF_ROW2& adapter, IN_ADDR nextHop, DWORD& elapsed) {
+    if (choice == RouteChoice::None) return GatewayCheck::NoRoute;
+    if (choice == RouteChoice::Ambiguous) return GatewayCheck::Ambiguous;
+    if (choice != RouteChoice::Found) return GatewayCheck::Unavailable;
+    if (!nextHop.s_addr) return GatewayCheck::OnLink;
+
+    SOCKADDR_INET target{}, source{};
+    target.si_family = AF_INET;
+    target.Ipv4.sin_addr = nextHop;
+    if (!ResolveSourceAddress(AF_INET, adapter, target, source)) return GatewayCheck::Unavailable;
+    const HANDLE channel = IcmpCreateFile();
+    if (channel == INVALID_HANDLE_VALUE) return GatewayCheck::Unavailable;
+    struct {
+        ICMP_ECHO_REPLY reply{};
+        char extra[32]{};
+    } response;
+    char payload[] = "LinkSteady";
+    const auto replies = IcmpSendEcho2Ex(channel, nullptr, nullptr, nullptr, source.Ipv4.sin_addr.s_addr,
+        nextHop.s_addr, payload, static_cast<WORD>(sizeof(payload) - 1), nullptr, &response, sizeof(response), 750);
+    const auto status = replies ? response.reply.Status : GetLastError();
+    IcmpCloseHandle(channel);
+    if (replies && status == IP_SUCCESS && response.reply.Address == nextHop.s_addr) {
+        elapsed = response.reply.RoundTripTime;
+        return GatewayCheck::Reply;
+    }
+    if (replies || status == IP_REQ_TIMED_OUT || status == IP_DEST_HOST_UNREACHABLE ||
+        status == IP_DEST_NET_UNREACHABLE) return GatewayCheck::NoReply;
+    return GatewayCheck::Unavailable;
+}
+
+int CheckName() {
+    const HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!done) return static_cast<int>(GetLastError());
+    WSADATA sockets{};
+    if (const int error = WSAStartup(MAKEWORD(2, 2), &sockets)) {
+        CloseHandle(done);
+        return error;
+    }
+    ADDRINFOEXW hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    ADDRINFOEXW* addresses = nullptr;
+    timeval timeout{2, 0};
+    OVERLAPPED operation{};
+    operation.hEvent = done;
+    int error = GetAddrInfoExW(kConnectionCheckHost, nullptr, NS_DNS, nullptr,
+        &hints, &addresses, &timeout, &operation, nullptr, nullptr);
+    if (error == WSA_IO_PENDING) {
+        // Winsock completes the overlapped request when its resolver deadline expires.
+        WaitForSingleObject(done, INFINITE);
+        error = GetAddrInfoExOverlappedResult(&operation);
+    }
+    const bool resolved = addresses != nullptr;
+    if (addresses) FreeAddrInfoExW(addresses);
+    WSACleanup();
+    CloseHandle(done);
+    return error ? error : resolved ? 0 : WSANO_DATA;
+}
+
+DWORD CheckHttps(DWORD& status) {
+    const HttpHandle session(WinHttpOpen(L"LinkSteady", WINHTTP_ACCESS_TYPE_NO_PROXY,
+        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+    if (!session.Get() || !WinHttpSetTimeouts(session.Get(), 2000, 2000, 2000, 2500)) return GetLastError();
+    DWORD retries = 2;
+    if (!WinHttpSetOption(session.Get(), WINHTTP_OPTION_CONNECT_RETRIES, &retries, sizeof(retries)))
+        return GetLastError();
+    const HttpHandle connection(WinHttpConnect(session.Get(), kConnectionCheckHost, INTERNET_DEFAULT_HTTPS_PORT, 0));
+    if (!connection.Get()) return GetLastError();
+    const HttpHandle request(WinHttpOpenRequest(connection.Get(), L"HEAD", L"/", nullptr,
+        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
+    if (!request.Get() || !DisableHttpFeatures(request.Get()) ||
+        !WinHttpSendRequest(request.Get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(request.Get(), nullptr)) return GetLastError();
+    DWORD size = sizeof(status);
+    if (!WinHttpQueryHeaders(request.Get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX)) return GetLastError();
+    return ERROR_SUCCESS;
+}
+
+std::wstring ReadWifiName(const GUID& adapter) {
+    DWORD version = 0;
+    HANDLE client = nullptr;
+    if (WlanOpenHandle(2, nullptr, &version, &client) != ERROR_SUCCESS) return {};
+    DWORD size = 0;
+    void* data = nullptr;
+    const auto status = WlanQueryInterface(client, &adapter, wlan_intf_opcode_current_connection,
+        nullptr, &size, &data, nullptr);
+    const std::unique_ptr<void, decltype(&WlanFreeMemory)> attributes(data, WlanFreeMemory);
+    WlanCloseHandle(client, nullptr);
+    if (status != ERROR_SUCCESS || !data || size < sizeof(WLAN_CONNECTION_ATTRIBUTES)) return {};
+    const auto& connection = *static_cast<const WLAN_CONNECTION_ATTRIBUTES*>(data);
+    const auto& ssid = connection.wlanAssociationAttributes.dot11Ssid;
+    if (connection.isState != wlan_interface_state_connected ||
+        !ssid.uSSIDLength || ssid.uSSIDLength > sizeof(ssid.ucSSID)) return {};
+    wchar_t decoded[DOT11_SSID_MAX_LENGTH]{};
+    const auto count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, reinterpret_cast<const char*>(ssid.ucSSID),
+        static_cast<int>(ssid.uSSIDLength), decoded, static_cast<int>(std::size(decoded)));
+    if (count) return {decoded, static_cast<size_t>(count)};
+    std::wstring escaped;
+    for (ULONG i = 0; i < ssid.uSSIDLength; ++i) {
+        wchar_t byte[5]{};
+        swprintf_s(byte, L"\\x%02X", static_cast<unsigned int>(ssid.ucSSID[i]));
+        escaped += byte;
+    }
+    return escaped;
+}
+
+std::wstring DescribeRoute(const wchar_t* family, const RouteSummary& route) {
+    std::wstring text = std::wstring(family) + L" Default Route: ";
+    switch (route.choice) {
+    case DefaultRoute::Unavailable: return text + L"Unavailable";
+    case DefaultRoute::None: return text + L"No Active Route";
+    case DefaultRoute::Ambiguous: return text + L"Multiple Equal-Cost Routes";
+    case DefaultRoute::Found: break;
+    }
+    switch (route.medium) {
+    case LinkMedium::WiFi: text += L"Wi-Fi"; break;
+    case LinkMedium::Ethernet: text += L"Ethernet"; break;
+    case LinkMedium::Virtual: return text + L"Virtual or Tunnel Adapter";
+    case LinkMedium::Other: text += L"Other Adapter"; break;
+    }
+    return text + L" (" + Rate(route.receiveLink) + L" Down / " + Rate(route.transmitLink) + L" Up)";
+}
+
+std::wstring DescribeProbes(const ConnectionCheck& check) {
+    std::wstring text = L"IPv4 Gateway: ";
+    switch (check.gateway) {
+    case GatewayCheck::Reply: text += L"Replied (" + std::to_wstring(check.gatewayMs) + L" ms)"; break;
+    case GatewayCheck::NoReply: text += L"No Echo Reply (Ping May Be Blocked)"; break;
+    case GatewayCheck::NoRoute: text += L"Skipped (No IPv4 Default Route)"; break;
+    case GatewayCheck::Ambiguous: text += L"Skipped (Multiple Equal-Cost Routes)"; break;
+    case GatewayCheck::OnLink: text += L"Skipped (On-Link Route)"; break;
+    case GatewayCheck::Unavailable: text += L"Unavailable"; break;
+    }
+    text += std::wstring(L"\r\nName Resolution (") + kConnectionCheckHost + L"): ";
+    text += check.nameError ? L"Failed (" + std::to_wstring(check.nameError) + L")" : L"Resolved";
+    text += L"\r\nDirect HTTPS: ";
+    text += check.httpStatus ? L"Reached Host (HTTP " + std::to_wstring(check.httpStatus) + L")"
+        : L"No HTTP Response (" + std::to_wstring(check.httpsError) + L")";
+    return text;
+}
+
+std::wstring DisplayWifiName(const std::wstring& name) {
+    if (name.empty()) return L"Unavailable";
+    std::wstring text;
+    for (const auto ch : name) {
+        if (ch < 0x20 || (ch >= 0x7f && ch <= 0x9f) || ch == 0x061c || ch == 0x200e || ch == 0x200f ||
+            (ch >= 0x2028 && ch <= 0x202e) || (ch >= 0x2066 && ch <= 0x2069)) {
+            wchar_t escaped[7]{};
+            swprintf_s(escaped, L"\\u%04X", static_cast<unsigned int>(ch));
+            text += escaped;
+        } else text += ch;
+    }
+    return text;
+}
+}
+
+ConnectionCheck ReadConnectionCheck() {
+    MIB_IF_ROW2 ipv4{}, ipv6{};
+    IN_ADDR gateway{};
+    const auto v4 = FindDefaultAdapter(AF_INET, ipv4, true, &gateway);
+    const auto v6 = FindDefaultAdapter(AF_INET6, ipv6, true);
+    ConnectionCheck result{SummarizeRoute(v4, ipv4), SummarizeRoute(v6, ipv6)};
+    result.gateway = ProbeGateway(v4, ipv4, gateway, result.gatewayMs);
+    result.nameError = CheckName();
+    result.httpsError = CheckHttps(result.httpStatus);
+    return result;
+}
+
+ConnectionDetails ReadConnectionDetails(bool includePersonal) {
+    MIB_IF_ROW2 ipv4{}, ipv6{};
+    const auto v4 = FindDefaultAdapter(AF_INET, ipv4, true);
+    const auto v6 = FindDefaultAdapter(AF_INET6, ipv6, true);
+    ConnectionDetails details{SummarizeRoute(v4, ipv4), SummarizeRoute(v6, ipv6), {}, {}, {}};
+    if (!includePersonal) return details;
+    if (v4 == RouteChoice::Found) details.localIpv4 = ReadLocalIpFor(AF_INET, ipv4);
+    if (v6 == RouteChoice::Found) details.localIpv6 = ReadLocalIpFor(AF_INET6, ipv6);
+    if (details.ipv4.medium == LinkMedium::WiFi) details.wifiName = ReadWifiName(ipv4.InterfaceGuid);
+    else if (details.ipv6.medium == LinkMedium::WiFi) details.wifiName = ReadWifiName(ipv6.InterfaceGuid);
+    return details;
+}
+
+std::wstring DescribeConnectionCheck(const ConnectionCheck& check) {
+    auto text = DescribeRoute(L"IPv4", check.ipv4) + L"\r\n" + DescribeRoute(L"IPv6", check.ipv6) +
+        L"\r\n\r\n" + DescribeProbes(check);
+    if (!check.httpStatus && check.nameError)
+        text += L"\r\n\r\nCheck Windows network settings. If DNS is the issue, try Flush Windows DNS Cache.";
+    else if (!check.httpStatus)
+        text += L"\r\n\r\nDirect HTTPS may be blocked. Check Windows proxy settings or try the host in your browser.";
+    else if (check.gateway == GatewayCheck::NoReply)
+        text += L"\r\n\r\nThe website replied. Your gateway may ignore pings.";
+    return text;
+}
+
+std::wstring DescribeDiagnostics(const ConnectionDetails& current, TcpStatus tcp,
+    ConnectionCheckAge age, const ConnectionCheck& check, bool includePersonal) {
+    auto text = std::wstring(L"TCP Auto-Tuning (Last Read): ") + DescribeTcp(tcp) + L"\r\n" +
+        DescribeRoute(L"IPv4", current.ipv4) + L"\r\n" + DescribeRoute(L"IPv6", current.ipv6);
+    if (includePersonal) {
+        text += L"\r\nLocal IPv4: " + (current.localIpv4.empty() ? L"Unavailable" : current.localIpv4);
+        text += L"\r\nLocal IPv6: " + (current.localIpv6.empty() ? L"Unavailable" : current.localIpv6);
+        text += L"\r\nWi-Fi Network Name: " + DisplayWifiName(current.wifiName);
+    }
+    switch (age) {
+    case ConnectionCheckAge::None: return text + L"\r\n\r\nLast Connection Check: Not Run";
+    case ConnectionCheckAge::Pending: return text + L"\r\n\r\nConnection Check: In Progress";
+    case ConnectionCheckAge::Stale: return text + L"\r\n\r\nLast Connection Check: Stale After a Network Change";
+    case ConnectionCheckAge::Unverified:
+        return text + L"\r\n\r\nLast Connection Check: Network Change Tracking Unavailable\r\n" + DescribeProbes(check);
+    case ConnectionCheckAge::Current: return text + L"\r\n\r\nLast Connection Check\r\n" + DescribeProbes(check);
+    }
+    return text;
 }
 
 namespace {
