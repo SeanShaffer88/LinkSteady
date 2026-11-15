@@ -2,6 +2,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <array>
 #include <string>
 #include <string_view>
 
@@ -45,6 +46,32 @@ ConnectionDetails ReadConnectionDetails(bool includePersonal);
 std::wstring DescribeConnectionCheck(const ConnectionCheck& check);
 std::wstring DescribeDiagnostics(const ConnectionDetails& current, TcpStatus tcp,
     ConnectionCheckAge age, const ConnectionCheck& check, bool includePersonal);
+
+struct WifiDetails {
+    ADDRESS_FAMILY family = AF_UNSPEC;
+    ULONG64 receiveLink = 0, transmitLink = 0;
+    ULONG channel = 0, frequencyMhz = 0;
+    LONG rssi = 0;
+    int quality = -1;
+    bool multilink = false;
+};
+WifiDetails ReadWifiDetails();
+std::wstring DescribeWifiDetails(const WifiDetails& details);
+
+inline constexpr wchar_t kLatencyAddress[] = L"1.1.1.1";
+inline constexpr unsigned kLatencySamples = 5;
+enum class LatencyStatus { Unavailable, NoRoute, Ambiguous, OnLink, OtherRoute, Sampled };
+struct LatencySample {
+    LatencyStatus status = LatencyStatus::Unavailable;
+    std::array<DWORD, kLatencySamples> times{};
+    unsigned issued = 0, received = 0;
+    DWORD localError = 0;
+};
+struct LatencyCheck {
+    LatencySample gateway, publicHost;
+};
+LatencyCheck ReadLatency();
+std::wstring DescribeLatency(const LatencyCheck& sample);
 
 struct TrafficReading {
     ADDRESS_FAMILY family = AF_UNSPEC;

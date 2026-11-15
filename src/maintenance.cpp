@@ -72,6 +72,28 @@ try {
 exit 22
 )PS";
 
+constexpr wchar_t kEnableRssScript[] = LR"RSS(
+$ErrorActionPreference = 'Stop'
+$env:PSModulePath = "$PSHOME\Modules"
+function Read-RssSettings {
+    CimCmdlets\Get-CimInstance -Namespace 'root/StandardCimv2' -ClassName 'MSFT_NetOffloadGlobalSetting' -OperationTimeoutSec 10
+}
+try {
+    Microsoft.PowerShell.Core\Import-Module -Name "$PSHOME\Modules\CimCmdlets\CimCmdlets.psd1" -ErrorAction Stop
+    $before = @(Read-RssSettings)
+    if ($before.Count -ne 1 -or $before[0].ReceiveSideScaling -isnot [byte]) { exit 41 }
+    if ($before[0].ReceiveSideScaling -eq 1) { exit 40 }
+    if ($before[0].ReceiveSideScaling -ne 0) { exit 41 }
+} catch { exit 41 }
+try {
+    $null = CimCmdlets\Set-CimInstance -InputObject $before[0] -Property @{ReceiveSideScaling=[byte]1} -OperationTimeoutSec 10
+    $after = @(Read-RssSettings)
+    if ($after.Count -eq 1 -and $after[0].ReceiveSideScaling -is [byte] -and
+        $after[0].ReceiveSideScaling -eq 1) { exit 0 }
+} catch {}
+exit 42
+)RSS";
+
 constexpr wchar_t kEnrollmentScript[] = LR"ENROLL(
 $ErrorActionPreference = 'Stop'
 $env:PSModulePath = "$PSHOME\Modules"
@@ -312,6 +334,10 @@ DWORD LaunchRepairOperation(HWND window, RepairOperation operation, HANDLE& proc
     if (operation == RepairOperation::FlushDns) {
         executable = system + L"\\ipconfig.exe";
         arguments = L"/flushdns";
+    } else if (operation == RepairOperation::EnableRss) {
+        executable = SystemPowerShell(system);
+        arguments = Arguments(kEnableRssScript);
+        if (arguments.empty()) return ERROR_INVALID_DATA;
     } else {
         if (operation != RepairOperation::Manual && operation != RepairOperation::Enable &&
             operation != RepairOperation::Disable) return ERROR_INVALID_PARAMETER;
