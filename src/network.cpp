@@ -3,14 +3,17 @@
 #include <icmpapi.h>
 #include <ipexport.h>
 #include <winhttp.h>
+#include <wlanapi.h>
 #include <wbemidl.h>
 #include <wrl/client.h>
 #include <roapi.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Networking.Connectivity.h>
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <cstddef>
+#include <cstring>
 #include <memory>
 #include <iterator>
 #include <string_view>
@@ -332,6 +335,24 @@ RouteSummary SummarizeRoute(RouteChoice choice, const MIB_IF_ROW2& adapter) {
     return {choice, medium, adapter.ReceiveLinkSpeed, adapter.TransmitLinkSpeed};
 }
 
+struct EchoResult {
+    DWORD status = 0, milliseconds = 0;
+    bool issued = false, replied = false;
+};
+
+EchoResult PingIpv4(HANDLE handle, IN_ADDR source, IN_ADDR destination, DWORD timeout) {
+    struct {
+        ICMP_ECHO_REPLY reply{};
+        char extra[32]{};
+    } response;
+    char payload[] = "LinkSteady";
+    const auto replies = IcmpSendEcho2Ex(handle, nullptr, nullptr, nullptr, source.s_addr, destination.s_addr,
+        payload, static_cast<WORD>(sizeof(payload) - 1), nullptr, &response, sizeof(response), timeout);
+    const auto status = replies ? response.reply.Status : GetLastError();
+    return {status, response.reply.RoundTripTime, replies || status == IP_REQ_TIMED_OUT,
+            replies && status == IP_SUCCESS && response.reply.Address == destination.s_addr};
+}
+
 GatewayCheck ProbeGateway(RouteChoice choice, const MIB_IF_ROW2& adapter, IN_ADDR nextHop, DWORD& elapsed) {
     if (choice == RouteChoice::None) return GatewayCheck::NoRoute;
     if (choice == RouteChoice::Ambiguous) return GatewayCheck::Ambiguous;
@@ -344,21 +365,14 @@ GatewayCheck ProbeGateway(RouteChoice choice, const MIB_IF_ROW2& adapter, IN_ADD
     if (!ResolveSourceAddress(AF_INET, adapter, target, source)) return GatewayCheck::Unavailable;
     const HANDLE channel = IcmpCreateFile();
     if (channel == INVALID_HANDLE_VALUE) return GatewayCheck::Unavailable;
-    struct {
-        ICMP_ECHO_REPLY reply{};
-        char extra[32]{};
-    } response;
-    char payload[] = "LinkSteady";
-    const auto replies = IcmpSendEcho2Ex(channel, nullptr, nullptr, nullptr, source.Ipv4.sin_addr.s_addr,
-        nextHop.s_addr, payload, static_cast<WORD>(sizeof(payload) - 1), nullptr, &response, sizeof(response), 750);
-    const auto status = replies ? response.reply.Status : GetLastError();
+    const auto echo = PingIpv4(channel, source.Ipv4.sin_addr, nextHop, 750);
     IcmpCloseHandle(channel);
-    if (replies && status == IP_SUCCESS && response.reply.Address == nextHop.s_addr) {
-        elapsed = response.reply.RoundTripTime;
+    if (echo.replied) {
+        elapsed = echo.milliseconds;
         return GatewayCheck::Reply;
     }
-    if (replies || status == IP_REQ_TIMED_OUT || status == IP_DEST_HOST_UNREACHABLE ||
-        status == IP_DEST_NET_UNREACHABLE) return GatewayCheck::NoReply;
+    if (echo.issued || echo.status == IP_DEST_HOST_UNREACHABLE || echo.status == IP_DEST_NET_UNREACHABLE)
+        return GatewayCheck::NoReply;
     return GatewayCheck::Unavailable;
 }
 
@@ -549,6 +563,195 @@ std::wstring DescribeDiagnostics(const ConnectionDetails& current, TcpStatus tcp
     case ConnectionCheckAge::Current: return text + L"\r\n\r\nLast Connection Check\r\n" + DescribeProbes(check);
     }
     return text;
+}
+
+namespace {
+constexpr bool ValidRssi(LONG rssi) { return rssi >= -127 && rssi < 0; }
+
+const wchar_t* WifiBand(ULONG mhz) {
+    if (mhz >= 2400 && mhz <= 2500) return L"2.4 GHz";
+    if (mhz >= 4900 && mhz < 5925) return L"5 GHz";
+    if (mhz >= 5925 && mhz <= 7125) return L"6 GHz";
+    if (mhz >= 57000 && mhz <= 71000) return L"60 GHz";
+    return nullptr;
+}
+
+void ReadWifiRadio(const GUID& adapter, WifiDetails& details) {
+    DWORD version = 0;
+    HANDLE handle = nullptr;
+    if (WlanOpenHandle(2, nullptr, &version, &handle) != ERROR_SUCCESS) return;
+    struct CloseWlan {
+        HANDLE handle;
+        ~CloseWlan() { WlanCloseHandle(handle, nullptr); }
+    } close{handle};
+
+    const auto query = [&](WLAN_INTF_OPCODE opcode, DWORD& size) {
+        void* data = nullptr;
+        const auto status = WlanQueryInterface(handle, &adapter, opcode, nullptr, &size, &data, nullptr);
+        if (status != ERROR_SUCCESS) size = 0;
+        return std::unique_ptr<void, decltype(&WlanFreeMemory)>(data, WlanFreeMemory);
+    };
+    DWORD size = 0;
+    auto channel = query(wlan_intf_opcode_channel_number, size);
+    if (channel && size >= sizeof(ULONG)) {
+        const auto reported = *static_cast<const ULONG*>(channel.get());
+        if (reported <= 255) details.channel = reported;
+    }
+
+    auto quality = query(wlan_intf_opcode_realtime_connection_quality, size);
+    constexpr size_t header = offsetof(WLAN_REALTIME_CONNECTION_QUALITY, linksInfo);
+    if (quality && size >= header) {
+        const auto& info = *static_cast<const WLAN_REALTIME_CONNECTION_QUALITY*>(quality.get());
+        if (info.ulLinkQuality <= 100) details.quality = static_cast<int>(info.ulLinkQuality);
+        details.multilink = info.bIsMLOConnection || info.ulNumLinks > 1;
+        const auto available = (size - header) / sizeof(WLAN_REALTIME_CONNECTION_QUALITY_LINK_INFO);
+        if (info.ulNumLinks <= available && info.ulNumLinks <= 16) {
+            const auto* links = static_cast<const unsigned char*>(quality.get()) + header;
+            for (ULONG i = 0; i < info.ulNumLinks; ++i) {
+                WLAN_REALTIME_CONNECTION_QUALITY_LINK_INFO link{};
+                std::memcpy(&link, links + i * sizeof(link), sizeof(link));
+                if (!ValidRssi(link.lRssi) || (details.rssi && link.lRssi <= details.rssi)) continue;
+                details.rssi = link.lRssi;
+                // Windows headers name this MHz while the API documentation also describes kHz.
+                const auto frequency = link.ulChannelCenterFrequencyMhz;
+                details.frequencyMhz = WifiBand(frequency) ? frequency :
+                    frequency % 1000 == 0 && WifiBand(frequency / 1000) ? frequency / 1000 : 0;
+            }
+        }
+    }
+    if (!details.rssi) {
+        auto signal = query(wlan_intf_opcode_rssi, size);
+        if (signal && size >= sizeof(LONG)) {
+            const auto reported = *static_cast<const LONG*>(signal.get());
+            if (ValidRssi(reported)) details.rssi = reported;
+        }
+    }
+}
+
+LatencySample PingSeries(const MIB_IF_ROW2& adapter, IN_ADDR address, bool publicHost) {
+    SOCKADDR_INET target{}, source{};
+    target.si_family = AF_INET;
+    target.Ipv4.sin_addr = address;
+    LatencySample sample;
+    const auto matchesPublicRoute = [&] {
+        if (!publicHost) return true;
+        // Keep public probes on the adapter Windows normally selects for this exact address.
+        DWORD index = 0;
+        const auto status = GetBestInterfaceEx(reinterpret_cast<sockaddr*>(&target), &index);
+        if (status == NO_ERROR && index == adapter.InterfaceIndex) return true;
+        sample = {};
+        sample.localError = status;
+        sample.status = status == NO_ERROR ? LatencyStatus::OtherRoute : LatencyStatus::Unavailable;
+        return false;
+    };
+    if (!matchesPublicRoute()) return sample;
+    if (!ResolveSourceAddress(AF_INET, adapter, target, source)) return sample;
+    const HANDLE handle = IcmpCreateFile();
+    if (handle == INVALID_HANDLE_VALUE) {
+        sample.localError = GetLastError();
+        return sample;
+    }
+    sample.status = LatencyStatus::Sampled;
+    for (unsigned i = 0; i < kLatencySamples; ++i) {
+        if (!matchesPublicRoute()) break;
+        const auto echo = PingIpv4(handle, source.Ipv4.sin_addr, address, 600);
+        if (!echo.issued) {
+            sample.localError = echo.status ? echo.status : ERROR_GEN_FAILURE;
+            break;
+        }
+        ++sample.issued;
+        if (echo.replied) sample.times[sample.received++] = echo.milliseconds;
+        if (i + 1 < kLatencySamples) Sleep(100);
+    }
+    IcmpCloseHandle(handle);
+    return sample;
+}
+
+std::wstring DescribeLatencyTarget(LatencySample sample) {
+    switch (sample.status) {
+    case LatencyStatus::NoRoute: return L"Skipped (No IPv4 Default Route)";
+    case LatencyStatus::Ambiguous: return L"Skipped (Multiple Equal-Cost IPv4 Routes)";
+    case LatencyStatus::OnLink: return L"Skipped (No Separate Gateway)";
+    case LatencyStatus::OtherRoute: return L"Skipped (Windows Selected a Different Adapter for This Address)";
+    case LatencyStatus::Unavailable:
+        return !sample.localError ? L"Unavailable" : L"Unavailable (Windows Error " +
+            std::to_wstring(sample.localError) + L")";
+    case LatencyStatus::Sampled: break;
+    }
+    if (!sample.issued) return L"No Echo Requests Issued (Windows Error " +
+        std::to_wstring(sample.localError) + L")";
+    std::wstring text;
+    if (sample.received) {
+        std::sort(sample.times.begin(), sample.times.begin() + sample.received);
+        const double median = (static_cast<double>(sample.times[(sample.received - 1) / 2]) +
+            sample.times[sample.received / 2]) / 2.0;
+        wchar_t milliseconds[48]{};
+        swprintf_s(milliseconds, L"Median %.1f ms", median);
+        text = std::wstring(milliseconds) + L" | Range " + std::to_wstring(sample.times.front()) +
+            L"-" + std::to_wstring(sample.times[sample.received - 1]) + L" ms\r\n";
+    } else {
+        text = L"No Echo Replies\r\n";
+    }
+    text += std::to_wstring(sample.issued - sample.received) + L"/" + std::to_wstring(sample.issued) +
+        L" Probes Without Reply";
+    if (sample.localError) text += L" | Stopped Early (Windows Error " + std::to_wstring(sample.localError) + L")";
+    return text;
+}
+}
+
+WifiDetails ReadWifiDetails() {
+    for (const auto family : {AF_INET, AF_INET6}) {
+        MIB_IF_ROW2 adapter{};
+        const auto addressFamily = static_cast<ADDRESS_FAMILY>(family);
+        if (FindDefaultAdapter(addressFamily, adapter, true) != RouteChoice::Found ||
+            adapter.Type != IF_TYPE_IEEE80211 || !adapter.InterfaceAndOperStatusFlags.HardwareInterface) continue;
+        WifiDetails details;
+        details.family = addressFamily;
+        details.receiveLink = adapter.ReceiveLinkSpeed;
+        details.transmitLink = adapter.TransmitLinkSpeed;
+        ReadWifiRadio(adapter.InterfaceGuid, details);
+        return details;
+    }
+    return {};
+}
+
+std::wstring DescribeWifiDetails(const WifiDetails& details) {
+    if (details.family == AF_UNSPEC) return L"No active Wi-Fi adapter was identified for an unambiguous default route.";
+    const auto band = WifiBand(details.frequencyMhz);
+    std::wstring text = details.family == AF_INET ? L"Wi-Fi (IPv4 Default Route)" : L"Wi-Fi (IPv6 Default Route)";
+    text += details.multilink && details.frequencyMhz ? L"\r\nStrongest Link Signal: " : L"\r\nSignal: ";
+    if (details.rssi) text += std::to_wstring(details.rssi) + L" dBm";
+    else if (details.quality >= 0) text += std::to_wstring(details.quality) + L"% Quality";
+    else text += L"Unavailable";
+    text += details.multilink ? L"\r\nStrongest Link Band: " : L"\r\nBand: ";
+    text += band ? std::wstring(band) + L" (" + std::to_wstring(details.frequencyMhz) + L" MHz)" : L"Unavailable";
+    text += L"\r\nAdapter-Reported Channel: ";
+    text += details.channel ? std::to_wstring(details.channel) : L"Unavailable";
+    return text + L"\r\nNegotiated Link: " + Rate(details.receiveLink) + L" Down / " +
+        Rate(details.transmitLink) + L" Up";
+}
+
+LatencyCheck ReadLatency() {
+    MIB_IF_ROW2 adapter{};
+    IN_ADDR gateway{}, external{};
+    const auto choice = FindDefaultAdapter(AF_INET, adapter, true, &gateway);
+    LatencyCheck check;
+    if (choice != RouteChoice::Found) {
+        check.gateway.status = check.publicHost.status = choice == RouteChoice::None ? LatencyStatus::NoRoute :
+            choice == RouteChoice::Ambiguous ? LatencyStatus::Ambiguous : LatencyStatus::Unavailable;
+        return check;
+    }
+    if (gateway.s_addr) check.gateway = PingSeries(adapter, gateway, false);
+    else check.gateway.status = LatencyStatus::OnLink;
+    if (InetPtonW(AF_INET, kLatencyAddress, &external) == 1)
+        check.publicHost = PingSeries(adapter, external, true);
+    return check;
+}
+
+std::wstring DescribeLatency(const LatencyCheck& check) {
+    return L"IPv4 Gateway\r\n" + DescribeLatencyTarget(check.gateway) + L"\r\n\r\nCloudflare (" +
+        kLatencyAddress + L")\r\n" + DescribeLatencyTarget(check.publicHost) +
+        L"\r\n\r\nNetworks can filter or deprioritize echo requests.";
 }
 
 namespace {

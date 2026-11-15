@@ -1,4 +1,5 @@
 #include "network.h"
+#include "dns_compare.h"
 #include "maintenance.h"
 #include "version.h"
 #include <shellapi.h>
@@ -16,10 +17,13 @@ constexpr wchar_t kEnrollmentTitle[] = L"LinkSteady " LINKSTEADY_VERSION_W;
 constexpr wchar_t kClass[] = L"LinkSteady.TrayWindow";
 constexpr UINT kIconId = 1;
 constexpr UINT kTray = WM_APP + 1, kNetwork = WM_APP + 2, kChecked = WM_APP + 3, kRepaired = WM_APP + 4,
-               kLeaseRenewed = WM_APP + 5, kPublicIpReady = WM_APP + 6, kConnectionReady = WM_APP + 7;
+               kLeaseRenewed = WM_APP + 5, kPublicIpReady = WM_APP + 6, kConnectionReady = WM_APP + 7,
+               kTrayProbeReady = WM_APP + 8;
 constexpr UINT_PTR kTrafficTimer = 1;
 enum Menu : UINT { Check = 1, Restore, Startup, AutoRepair, NetworkSettings, Exit, FlushDns, RenewDhcp, ProxySettings,
-                   CopyLocalIp, CopyPublicIp, MeasureTraffic, CheckConnection, CopyDiagnostics };
+                   CopyLocalIp, CopyPublicIp, MeasureTraffic, CheckConnection, CopyDiagnostics,
+                   ShowWifi, CheckLatency, CompareDns, EnableRss };
+enum class TrayProbe { None, Wifi, Latency, Dns };
 
 struct State {
     NOTIFYICONDATAW icon{};
@@ -56,6 +60,16 @@ struct ConnectionLookup {
     HWND recipient = nullptr;
     ConnectionCheck result;
 } connectionLookup;
+
+struct TrayProbeLookup {
+    std::atomic<TrayProbe> pending{TrayProbe::None};
+    SRWLOCK lock = SRWLOCK_INIT;
+    HWND recipient = nullptr;
+    ULONG64 generation = 0;
+    WifiDetails wifi;
+    LatencyCheck latency;
+    std::array<wchar_t, 2048> dns{};
+} trayProbe;
 
 bool OperationPending() {
     return state.repairProcess || state.renewingLease;
@@ -281,6 +295,86 @@ void ReportConnectionCheck(HWND window) {
     Inform(window, report.c_str(), MB_ICONINFORMATION, L"Connection Check");
 }
 
+DWORD WINAPI ReadTrayProbe(void*) {
+    const auto operation = trayProbe.pending.load();
+    WifiDetails wifi;
+    LatencyCheck latency;
+    std::wstring dns;
+    if (operation == TrayProbe::Wifi) wifi = ReadWifiDetails();
+    if (operation == TrayProbe::Latency) latency = ReadLatency();
+    if (operation == TrayProbe::Dns) {
+        try {
+            dns = CompareDnsResponseTimes();
+        } catch (const std::bad_alloc&) {}
+    }
+
+    AcquireSRWLockExclusive(&trayProbe.lock);
+    trayProbe.wifi = wifi;
+    trayProbe.latency = latency;
+    if (operation == TrayProbe::Dns) {
+        const auto report = dns.empty() || dns.size() >= trayProbe.dns.size()
+            ? L"LinkSteady could not return the DNS comparison." : dns.c_str();
+        wcscpy_s(trayProbe.dns.data(), trayProbe.dns.size(), report);
+    }
+    if (!trayProbe.recipient || !PostMessageW(trayProbe.recipient, kTrayProbeReady, 0, 0))
+        trayProbe.pending.store(TrayProbe::None);
+    ReleaseSRWLockExclusive(&trayProbe.lock);
+    return 0;
+}
+
+const wchar_t* TrayProbeTitle(TrayProbe operation) {
+    if (operation == TrayProbe::Wifi) return L"Wi-Fi Details";
+    if (operation == TrayProbe::Dns) return L"Compare DNS Response Times";
+    return L"Check Latency";
+}
+
+void StartTrayProbe(HWND window, TrayProbe operation) {
+    if (trayProbe.pending.load() != TrayProbe::None) return;
+    const auto title = TrayProbeTitle(operation);
+    if (operation != TrayProbe::Wifi) {
+        const auto prompt = operation == TrayProbe::Dns
+            ? std::wstring(L"Compare DNS response times?\n\nLinkSteady will look up www.microsoft.com, "
+                L"www.cloudflare.com, and www.iana.org using Windows-configured DNS and Cloudflare (1.1.1.1). "
+                L"Both resolvers receive the lookups. Cloudflare can see the public IP address of this connection.")
+            : L"Check latency?\n\nLinkSteady will send up to five IPv4 echo requests each to "
+            L"the current gateway, if available, and Cloudflare (" + std::wstring(kLatencyAddress) +
+            L"). Cloudflare can see the public IP address of this connection.";
+        if (MessageBoxW(window, prompt.c_str(), title, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES ||
+            !IsWindow(window)) return;
+    }
+    AcquireSRWLockExclusive(&trayProbe.lock);
+    trayProbe.recipient = window;
+    trayProbe.generation = state.networkGeneration.load();
+    trayProbe.pending.store(operation);
+    ReleaseSRWLockExclusive(&trayProbe.lock);
+    if (!QueueUserWorkItem(ReadTrayProbe, nullptr, WT_EXECUTELONGFUNCTION)) {
+        trayProbe.pending.store(TrayProbe::None);
+        Inform(window, L"Could not start the request.", MB_ICONWARNING, title);
+    }
+}
+
+void ReportTrayProbe(HWND window) {
+    AcquireSRWLockExclusive(&trayProbe.lock);
+    const auto operation = trayProbe.pending.exchange(TrayProbe::None);
+    const auto generation = trayProbe.generation;
+    const auto wifi = trayProbe.wifi;
+    const auto latency = trayProbe.latency;
+    const auto dns = trayProbe.dns;
+    ReleaseSRWLockExclusive(&trayProbe.lock);
+    if (operation == TrayProbe::None) return;
+
+    const auto title = TrayProbeTitle(operation);
+    if (generation != state.networkGeneration.load()) {
+        Inform(window, L"The network changed during the request. Try again.", MB_ICONWARNING, title);
+        return;
+    }
+    auto report = operation == TrayProbe::Wifi ? DescribeWifiDetails(wifi) :
+        operation == TrayProbe::Dns ? std::wstring(dns.data()) : DescribeLatency(latency);
+    if (!state.routes || !state.interfaces)
+        report += L"\r\n\r\nWindows network change tracking was unavailable.";
+    Inform(window, report.c_str(), MB_ICONINFORMATION, title);
+}
+
 void CopyConnectionDiagnostics(HWND window) {
     const auto choice = MessageBoxW(window,
         L"Include local IP addresses and the Wi-Fi network name?\n\n"
@@ -375,6 +469,16 @@ void FlushDnsCache(HWND window) {
         StartOperation(window, RepairOperation::FlushDns);
 }
 
+void EnableReceiveSideScaling(HWND window) {
+    if (OperationPending()) return;
+    if (MessageBoxW(window, L"Enable Receive Side Scaling?\n\n"
+                            L"Windows will enable RSS if it reports the setting is disabled. RSS can distribute "
+                            L"receive processing across CPU cores on compatible adapters. Benefits depend on the adapter "
+                            L"and workload. This is a system-wide setting and requires administrator approval.",
+                    kTitle, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES)
+        StartOperation(window, RepairOperation::EnableRss);
+}
+
 struct LeaseRequest {
     HWND window;
     unsigned long long luid;
@@ -444,6 +548,15 @@ void FinishRepair(HWND window) {
         else {
             const auto message = L"Windows could not clear the DNS cache. ipconfig exit code " + std::to_wstring(code) + L".";
             Inform(window, message.c_str(), MB_ICONWARNING);
+        }
+        return;
+    }
+    if (state.repairOperation == RepairOperation::EnableRss) {
+        switch (code) {
+        case 0: Inform(window, L"Windows enabled and verified Receive Side Scaling."); break;
+        case 40: Inform(window, L"Receive Side Scaling is already enabled."); break;
+        case 41: Inform(window, L"Windows did not report a supported RSS setting.", MB_ICONWARNING); break;
+        default: Inform(window, L"Windows could not enable or verify Receive Side Scaling.", MB_ICONWARNING);
         }
         return;
     }
@@ -528,6 +641,10 @@ void ShowMenu(HWND window, POINT at) {
     AppendMenuW(menu, MF_STRING, Check, L"&Check now");
     AppendMenuW(menu, MF_STRING | (connectionLookup.pending.load() ? MF_GRAYED : MF_ENABLED),
         CheckConnection, connectionLookup.pending.load() ? L"Checking Connection..." : L"Check C&onnection...");
+    const auto probe = trayProbe.pending.load();
+    const auto probeFlags = MF_STRING | (probe == TrayProbe::None ? MF_ENABLED : MF_GRAYED);
+    AppendMenuW(menu, probeFlags, ShowWifi, probe == TrayProbe::Wifi ? L"Reading Wi-Fi Details..." : L"&Wi-Fi Details");
+    AppendMenuW(menu, probeFlags, CheckLatency, probe == TrayProbe::Latency ? L"Checking Latency..." : L"Check La&tency...");
     AppendMenuW(menu, MF_STRING, CopyDiagnostics, L"Copy &Diagnostics...");
     AppendMenuW(menu, MF_STRING | (state.trafficStart.luid ? MF_GRAYED : MF_ENABLED), MeasureTraffic,
                 state.trafficStart.luid ? L"Measuring adapter traffic..." : L"&Measure adapter traffic (5 sec)");
@@ -545,6 +662,14 @@ void ShowMenu(HWND window, POINT at) {
         AppendMenuW(repairs, MF_STRING, ProxySettings, L"Open Windows &proxy settings");
         if (!AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(repairs), L"Network &repairs")) DestroyMenu(repairs);
     }
+    if (const HMENU optimization = CreatePopupMenu()) {
+        AppendMenuW(optimization, MF_STRING | (OperationPending() ? MF_GRAYED : MF_ENABLED),
+                    EnableRss, L"Enable &Receive Side Scaling...");
+        AppendMenuW(optimization, probeFlags, CompareDns,
+                    probe == TrayProbe::Dns ? L"Comparing DNS Response Times..." : L"Compare &DNS Response Times...");
+        if (!AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(optimization), L"Network Optimi&zation"))
+            DestroyMenu(optimization);
+    }
     AppendMenuW(menu, MF_STRING, NetworkSettings, L"Open Windows &network settings");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, Exit, L"E&xit LinkSteady");
@@ -558,6 +683,10 @@ void ShowMenu(HWND window, POINT at) {
     switch (command) {
     case Check: CheckTcp(window, true); break;
     case CheckConnection: StartConnectionCheck(window); break;
+    case ShowWifi: StartTrayProbe(window, TrayProbe::Wifi); break;
+    case CheckLatency: StartTrayProbe(window, TrayProbe::Latency); break;
+    case CompareDns: StartTrayProbe(window, TrayProbe::Dns); break;
+    case EnableRss: EnableReceiveSideScaling(window); break;
     case CopyDiagnostics: CopyConnectionDiagnostics(window); break;
     case MeasureTraffic: StartTrafficSample(window); break;
     case CopyLocalIp: CopyLocalAddress(window); break;
@@ -640,6 +769,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
     case kRepaired: FinishRepair(window); return 0;
     case kPublicIpReady: ReportPublicAddress(window); return 0;
     case kConnectionReady: ReportConnectionCheck(window); return 0;
+    case kTrayProbeReady: ReportTrayProbe(window); return 0;
     case kLeaseRenewed: ReportLeaseResult(window, lp == 1, static_cast<DWORD>(wp)); return 0;
     case WM_TIMER:
         if (wp == kTrafficTimer) FinishTrafficSample(window);
@@ -651,6 +781,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         AcquireSRWLockExclusive(&connectionLookup.lock);
         connectionLookup.recipient = nullptr;
         ReleaseSRWLockExclusive(&connectionLookup.lock);
+        AcquireSRWLockExclusive(&trayProbe.lock);
+        trayProbe.recipient = nullptr;
+        ReleaseSRWLockExclusive(&trayProbe.lock);
         if (state.trafficStart.luid) KillTimer(window, kTrafficTimer);
         if (state.routes) CancelMibChangeNotify2(state.routes);
         if (state.interfaces) CancelMibChangeNotify2(state.interfaces);
