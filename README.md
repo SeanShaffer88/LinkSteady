@@ -6,6 +6,8 @@ Setup installs for the current user in `%LOCALAPPDATA%\Programs\LinkSteady` on x
 
 - **TCP auto-tuning** is the last completed read of the Windows Internet TCP profile. Opening the menu or changing route/interface state prompts a fresh read. Windows manages the receive window automatically when the setting is **Normal**. This is a throughput-related baseline; the app does not measure internet speed or diagnose every possible bottleneck.
 - **IPv4/IPv6 local link** shows the negotiated rates of each family’s lowest metric active default route when it is physical and unambiguous. Actual internet throughput also depends on the ISP, Wi-Fi conditions, VPN, destination, and congestion. Application traffic may use other routes.
+- **Check Connection** identifies the default-route adapters and, after confirmation, checks the IPv4 gateway with one ICMP echo, resolves `www.microsoft.com` through Windows, then sends that host a direct HTTPS HEAD request. Microsoft sees the connecting public IP address. A gateway may ignore pings even when the website replies. An HTTP response confirms reachability to this host over HTTPS. Networks that require a proxy can block the direct check. LinkSteady marks the result stale if Windows reports a route or interface change.
+- **Copy Diagnostics** copies the current route and link summary, last-read TCP auto-tuning, and latest connection check. The default choice leaves out addresses and the Wi-Fi name. To include them for one copy, choose **Yes**. A local adapter address may be publicly routable, and Windows may require location access for the Wi-Fi name. The report shows unavailable fields when Windows cannot supply them. Copying diagnostics uses local information and the cached result without running a new connection check.
 - **Measure adapter traffic (5 sec)** displays average receive and transmit Mbps from Windows interface counters, alongside the adapter's reported negotiated link rates. The sample uses a single default-route adapter, preferring IPv4. LinkSteady sends no test traffic. An idle adapter can show zero traffic. The sample is discarded when Windows reports a route or interface change, the counters decrease, or the timing is unsuitable. If change notifications are unavailable, the sample cannot start.
 - **Copy local IP address** copies the Windows-selected source address on the lowest-metric active default route, preferring IPv4 and falling back to IPv6. This lookup is local.
 - **Copy public IP address** asks before contacting [ipify](https://www.ipify.org/) over HTTPS, then copies the single IPv4 or IPv6 address returned for that connection. The service sees the connection's public address. LinkSteady uses a direct request, so a network that requires a proxy may prevent the lookup. The app skips copying if the clipboard changed while it waited.
@@ -50,11 +52,13 @@ Get-Content ./build/status.txt
 To package an existing x64 build, use Inno Setup 7 and a new output directory. The version must match the built executable.
 
 ```powershell
-pwsh -NoProfile -File ./package.ps1 -Version 0.4.0-beta.2 -IsccPath 'C:\Program Files\Inno Setup 7\ISCC.exe' -OutputDirectory ./out/0.4.0-beta.2
+pwsh -NoProfile -File ./package.ps1 -Version 0.4.0-beta.3 -IsccPath 'C:\Program Files\Inno Setup 7\ISCC.exe' -OutputDirectory ./out/0.4.0-beta.3
 ```
 
 Run the same build with `-TestIp` to check public response parsing offline.
 Use `-TestTraffic` to build and run the offline traffic fixture. To check the Windows counter reader on a connected PC, run `./build/LinkSteadyTrafficFixture.exe --live`. The live fixture checks the endpoints of the sample. The tray also invalidates samples when it receives Windows network-change notifications.
+
+Use `-TestDiagnostics` to check result formatting, stale results, and clipboard report redaction offline. Run `./build/LinkSteadyDiagnosticsFixture.exe --live` to explicitly perform the gateway, name resolution, and HTTPS probes on this PC. The live fixture prints the redacted result and returns 0 when name resolution and HTTPS both succeed.
 
 Use `--status` in place of `--check` to include the executable version, diagnostic process ID, scheduled-task lookup and listing results, startup registration, and DHCP renewal eligibility. The read-only command returns 2 if it cannot determine TCP, scheduled-task, or startup status. `0x8000000A` means that check did not run. For example, the root listing is unnecessary when the exact lookup finds the task.
 

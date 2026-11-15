@@ -19,6 +19,33 @@ std::wstring ReadLocalIp();
 std::wstring ReadPublicIp();
 std::wstring ParsePublicIpResponse(std::string_view body);
 
+inline constexpr wchar_t kConnectionCheckHost[] = L"www.microsoft.com";
+enum class DefaultRoute { Unavailable, None, Ambiguous, Found };
+enum class LinkMedium { Other, Ethernet, WiFi, Virtual };
+struct RouteSummary {
+    DefaultRoute choice = DefaultRoute::Unavailable;
+    LinkMedium medium = LinkMedium::Other;
+    ULONG64 receiveLink = 0, transmitLink = 0;
+};
+enum class GatewayCheck { Unavailable, NoRoute, Ambiguous, OnLink, Reply, NoReply };
+struct ConnectionCheck {
+    RouteSummary ipv4, ipv6;
+    GatewayCheck gateway = GatewayCheck::Unavailable;
+    DWORD gatewayMs = 0;
+    int nameError = 0;
+    DWORD httpStatus = 0, httpsError = 0;
+};
+struct ConnectionDetails {
+    RouteSummary ipv4, ipv6;
+    std::wstring localIpv4, localIpv6, wifiName;
+};
+enum class ConnectionCheckAge { None, Pending, Current, Stale, Unverified };
+ConnectionCheck ReadConnectionCheck();
+ConnectionDetails ReadConnectionDetails(bool includePersonal);
+std::wstring DescribeConnectionCheck(const ConnectionCheck& check);
+std::wstring DescribeDiagnostics(const ConnectionDetails& current, TcpStatus tcp,
+    ConnectionCheckAge age, const ConnectionCheck& check, bool includePersonal);
+
 struct TrafficReading {
     ADDRESS_FAMILY family = AF_UNSPEC;
     ULONG64 luid = 0;

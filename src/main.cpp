@@ -16,10 +16,10 @@ constexpr wchar_t kEnrollmentTitle[] = L"LinkSteady " LINKSTEADY_VERSION_W;
 constexpr wchar_t kClass[] = L"LinkSteady.TrayWindow";
 constexpr UINT kIconId = 1;
 constexpr UINT kTray = WM_APP + 1, kNetwork = WM_APP + 2, kChecked = WM_APP + 3, kRepaired = WM_APP + 4,
-               kLeaseRenewed = WM_APP + 5, kPublicIpReady = WM_APP + 6;
+               kLeaseRenewed = WM_APP + 5, kPublicIpReady = WM_APP + 6, kConnectionReady = WM_APP + 7;
 constexpr UINT_PTR kTrafficTimer = 1;
 enum Menu : UINT { Check = 1, Restore, Startup, AutoRepair, NetworkSettings, Exit, FlushDns, RenewDhcp, ProxySettings,
-                   CopyLocalIp, CopyPublicIp, MeasureTraffic };
+                   CopyLocalIp, CopyPublicIp, MeasureTraffic, CheckConnection, CopyDiagnostics };
 
 struct State {
     NOTIFYICONDATAW icon{};
@@ -36,6 +36,10 @@ struct State {
     std::atomic<ULONG64> networkGeneration{};
     ULONG64 trafficGeneration = 0;
     TrafficReading trafficStart;
+    ULONG64 connectionGeneration = 0;
+    ULONG64 pendingConnectionGeneration = 0;
+    ConnectionCheck connectionCheck;
+    bool hasConnectionCheck = false;
 } state;
 
 struct PublicIpLookup {
@@ -45,6 +49,13 @@ struct PublicIpLookup {
     DWORD clipboardSequence = 0;
     std::array<wchar_t, INET6_ADDRSTRLEN> address{};
 } publicIp;
+
+struct ConnectionLookup {
+    std::atomic_bool pending{};
+    SRWLOCK lock = SRWLOCK_INIT;
+    HWND recipient = nullptr;
+    ConnectionCheck result;
+} connectionLookup;
 
 bool OperationPending() {
     return state.repairProcess || state.renewingLease;
@@ -133,7 +144,7 @@ void FinishTrafficSample(HWND window) {
     else Inform(window, result.c_str(), MB_ICONINFORMATION, L"Adapter traffic");
 }
 
-bool CopyIpText(HWND window, const wchar_t* text, DWORD expectedSequence) {
+bool CopyClipboardText(HWND window, const wchar_t* text, DWORD expectedSequence) {
     const auto bytes = (wcslen(text) + 1) * sizeof(wchar_t);
     const auto memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
     if (!memory) return false;
@@ -161,7 +172,7 @@ void CopyLocalAddress(HWND window) {
         Inform(window, L"No usable local IP address was found for the default route.", MB_ICONWARNING);
         return;
     }
-    if (CopyIpText(window, address.c_str(), 0)) Inform(window, L"Local IP address copied.");
+    if (CopyClipboardText(window, address.c_str(), 0)) Inform(window, L"Local IP address copied.");
     else Inform(window, L"Could not copy the local IP address. Try again.", MB_ICONWARNING);
 }
 
@@ -208,9 +219,93 @@ void ReportPublicAddress(HWND window) {
         return;
     }
     const auto sequence = publicIp.clipboardSequence;
-    if (!sequence || !CopyIpText(window, address.data(), sequence))
+    if (!sequence || !CopyClipboardText(window, address.data(), sequence))
         Inform(window, L"Could not copy the public IP address. The clipboard may have changed or be busy. Try again.", MB_ICONWARNING);
     else Inform(window, L"Public IP address copied.");
+}
+
+ConnectionCheckAge LastConnectionAge(ULONG64 generation) {
+    if (!state.hasConnectionCheck)
+        return connectionLookup.pending.load() ? ConnectionCheckAge::Pending : ConnectionCheckAge::None;
+    if (state.connectionGeneration != generation) return ConnectionCheckAge::Stale;
+    if (!state.routes || !state.interfaces) return ConnectionCheckAge::Unverified;
+    return ConnectionCheckAge::Current;
+}
+
+DWORD WINAPI QueryConnection(void*) {
+    const auto result = ReadConnectionCheck();
+    AcquireSRWLockExclusive(&connectionLookup.lock);
+    connectionLookup.result = result;
+    if (!connectionLookup.recipient || !PostMessageW(connectionLookup.recipient, kConnectionReady, 0, 0))
+        connectionLookup.pending.store(false);
+    ReleaseSRWLockExclusive(&connectionLookup.lock);
+    return 0;
+}
+
+void StartConnectionCheck(HWND window) {
+    if (connectionLookup.pending.load()) return;
+    const auto prompt = std::wstring(L"Check the connection?\n\nLinkSteady will ping the IPv4 gateway if available, "
+        L"resolve ") + kConnectionCheckHost +
+        L" and send it a direct HTTPS request. Microsoft will see the public IP address of this connection.";
+    if (MessageBoxW(window, prompt.c_str(), L"Check Connection",
+        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES || !IsWindow(window)) return;
+    const auto generation = state.networkGeneration.load();
+    AcquireSRWLockExclusive(&connectionLookup.lock);
+    connectionLookup.recipient = window;
+    connectionLookup.pending.store(true);
+    ReleaseSRWLockExclusive(&connectionLookup.lock);
+    if (!QueueUserWorkItem(QueryConnection, nullptr, WT_EXECUTELONGFUNCTION)) {
+        connectionLookup.pending.store(false);
+        Inform(window, L"Could not start the connection check.", MB_ICONWARNING, L"Check Connection");
+        return;
+    }
+    state.pendingConnectionGeneration = generation;
+}
+
+void ReportConnectionCheck(HWND window) {
+    AcquireSRWLockExclusive(&connectionLookup.lock);
+    state.connectionCheck = connectionLookup.result;
+    connectionLookup.pending.store(false);
+    ReleaseSRWLockExclusive(&connectionLookup.lock);
+    state.hasConnectionCheck = true;
+    state.connectionGeneration = state.pendingConnectionGeneration;
+    const auto age = LastConnectionAge(state.networkGeneration.load());
+    if (age == ConnectionCheckAge::Stale) {
+        Inform(window, L"The network changed during the connection check. Run it again for the active connection.",
+            MB_ICONWARNING, L"Connection Check");
+        return;
+    }
+    auto report = DescribeConnectionCheck(state.connectionCheck);
+    if (age == ConnectionCheckAge::Unverified)
+        report += L"\r\n\r\nWindows network change tracking was unavailable during this check.";
+    Inform(window, report.c_str(), MB_ICONINFORMATION, L"Connection Check");
+}
+
+void CopyConnectionDiagnostics(HWND window) {
+    const auto choice = MessageBoxW(window,
+        L"Include local IP addresses and the Wi-Fi network name?\n\n"
+        L"Yes: Include available network details. A local adapter address may be publicly routable. "
+        L"Windows may ask for location access to read the Wi-Fi name.\n"
+        L"No: Copy diagnostics with these fields omitted.",
+        L"Copy Diagnostics", MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2);
+    if ((choice != IDYES && choice != IDNO) || !IsWindow(window)) return;
+    const auto generation = state.networkGeneration.load();
+    const auto sequence = GetClipboardSequenceNumber();
+    const bool personal = choice == IDYES;
+    const auto details = ReadConnectionDetails(personal);
+    if (generation != state.networkGeneration.load()) {
+        Inform(window, L"The network changed while gathering diagnostics. Try again.",
+            MB_ICONWARNING, L"Copy Diagnostics");
+        return;
+    }
+    auto report = std::wstring(kEnrollmentTitle) + L"\r\n" +
+        DescribeDiagnostics(details, state.status, LastConnectionAge(generation), state.connectionCheck, personal);
+    if (state.hasConnectionCheck && connectionLookup.pending.load())
+        report += L"\r\n\r\nConnection Check: In Progress";
+    if (sequence && CopyClipboardText(window, report.c_str(), sequence))
+        Inform(window, L"Diagnostics copied.", MB_ICONINFORMATION, L"Copy Diagnostics");
+    else Inform(window, L"Could not copy diagnostics. The clipboard may have changed or be busy. Try again.",
+        MB_ICONWARNING, L"Copy Diagnostics");
 }
 
 void CALLBACK RepairComplete(void* context, BOOLEAN) {
@@ -432,6 +527,9 @@ void ShowMenu(HWND window, POINT at) {
     AppendMenuW(menu, label, 0, L"Local link rates are not internet speed");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, Check, L"&Check now");
+    AppendMenuW(menu, MF_STRING | (connectionLookup.pending.load() ? MF_GRAYED : MF_ENABLED),
+        CheckConnection, connectionLookup.pending.load() ? L"Checking Connection..." : L"Check C&onnection...");
+    AppendMenuW(menu, MF_STRING, CopyDiagnostics, L"Copy &Diagnostics...");
     AppendMenuW(menu, MF_STRING | (state.trafficStart.luid ? MF_GRAYED : MF_ENABLED), MeasureTraffic,
                 state.trafficStart.luid ? L"Measuring adapter traffic..." : L"&Measure adapter traffic (5 sec)");
     AppendMenuW(menu, MF_STRING, CopyLocalIp, L"Copy &local IP address");
@@ -460,6 +558,8 @@ void ShowMenu(HWND window, POINT at) {
     DestroyMenu(menu);
     switch (command) {
     case Check: CheckTcp(window, true); break;
+    case CheckConnection: StartConnectionCheck(window); break;
+    case CopyDiagnostics: CopyConnectionDiagnostics(window); break;
     case MeasureTraffic: StartTrafficSample(window); break;
     case CopyLocalIp: CopyLocalAddress(window); break;
     case CopyPublicIp: CopyPublicAddress(window); break;
@@ -540,6 +640,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
     }
     case kRepaired: FinishRepair(window); return 0;
     case kPublicIpReady: ReportPublicAddress(window); return 0;
+    case kConnectionReady: ReportConnectionCheck(window); return 0;
     case kLeaseRenewed: ReportLeaseResult(window, lp == 1, static_cast<DWORD>(wp)); return 0;
     case WM_TIMER:
         if (wp == kTrafficTimer) FinishTrafficSample(window);
@@ -548,6 +649,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         ExitTray(window);
         return 0;
     case WM_DESTROY:
+        AcquireSRWLockExclusive(&connectionLookup.lock);
+        connectionLookup.recipient = nullptr;
+        ReleaseSRWLockExclusive(&connectionLookup.lock);
         if (state.trafficStart.luid) KillTimer(window, kTrafficTimer);
         if (state.routes) CancelMibChangeNotify2(state.routes);
         if (state.interfaces) CancelMibChangeNotify2(state.interfaces);
