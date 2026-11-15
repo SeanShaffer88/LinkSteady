@@ -1,6 +1,8 @@
 # LinkSteady
 
-Portable Windows x64 tray utility that checks Windows TCP receive auto-tuning and shows local link rates. Run `LinkSteady.exe`, then select its pulse icon in the Windows notification area or under hidden icons. Select **Check now** for a fresh reading or **Exit LinkSteady** to quit.
+Windows x64 tray utility that checks Windows TCP receive auto-tuning and shows local link rates. Install with the **Setup.exe** release asset to add a Start menu shortcut, or extract **Portable.zip** and run `LinkSteady.exe` directly. Select its pulse icon in the Windows notification area or under hidden icons. Select **Check now** for a fresh reading or **Exit LinkSteady** to quit.
+
+Setup installs for the current user in `%LOCALAPPDATA%\Programs\LinkSteady` on x64 Windows 10 or later. Exit any running LinkSteady copy before installing, updating, or uninstalling. Uninstall from Windows **Installed apps**. The uninstaller clears **Start with Windows** when it points to the installed executable. Turn off **Automatically repair TCP auto-tuning** from the tray before uninstalling if you want to remove its shared Task Scheduler registration.
 
 - **TCP auto-tuning** is the last completed read of the Windows Internet TCP profile. Opening the menu or changing route/interface state prompts a fresh read. Windows manages the receive window automatically when the setting is **Normal**. This is a throughput-related baseline; the app does not measure internet speed or diagnose every possible bottleneck.
 - **IPv4/IPv6 local link** shows the negotiated rates of each family’s lowest metric active default route when it is physical and unambiguous. Actual internet throughput also depends on the ISP, Wi-Fi conditions, VPN, destination, and congestion. Application traffic may use other routes.
@@ -36,13 +38,19 @@ if ($row.Count -eq 1 -and $row[0].AutoTuningLevelLocal -eq 3 -and
 }
 ```
 
-Build with x64 MSVC tools, the Windows SDK, and PowerShell 7. No package restore is needed:
+Build with x64 MSVC tools, the Windows SDK, and PowerShell 7.
 
 ```powershell
 pwsh -NoProfile -File ./build.ps1
 Start-Process ./build/LinkSteady.exe -ArgumentList '--check' -Wait -PassThru -RedirectStandardOutput ./build/status.txt |
     Select-Object ExitCode
 Get-Content ./build/status.txt
+```
+
+To package an existing x64 build, use Inno Setup 7 and a new output directory. The version must match the built executable.
+
+```powershell
+pwsh -NoProfile -File ./package.ps1 -Version 0.4.0-beta.2 -IsccPath 'C:\Program Files\Inno Setup 7\ISCC.exe' -OutputDirectory ./out/0.4.0-beta.2
 ```
 
 Run the same build with `-TestIp` to check public response parsing offline.
