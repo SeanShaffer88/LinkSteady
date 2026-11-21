@@ -14,6 +14,13 @@ constexpr wchar_t kTaskUri[] = L"\\LinkSteady-AutoRepair";
 constexpr wchar_t kTaskSource[] = L"LinkSteady";
 constexpr wchar_t kTaskDescription[] = L"LinkSteady automatic repair for the Windows Internet TCP profile.";
 
+struct TaskDescriptor {
+    const wchar_t* name;
+    const wchar_t* uri;
+    const wchar_t* description;
+    std::wstring arguments;
+};
+
 std::wstring StartupCommand() {
     wchar_t executable[260]{};
     const DWORD length = GetModuleFileNameW(nullptr, executable, static_cast<DWORD>(std::size(executable)));
@@ -93,6 +100,37 @@ try {
 } catch {}
 exit 42
 )RSS";
+
+// The fixed property prefix and normalized payload bytes identify each offload task.
+constexpr wchar_t kOffloadScript[] = LR"OFFLOAD(
+$ErrorActionPreference = 'Stop'
+$env:PSModulePath = "$PSHOME\Modules"
+function Read-OffloadSettings {
+    CimCmdlets\Get-CimInstance -Namespace 'root/StandardCimv2' -ClassName 'MSFT_NetOffloadGlobalSetting' -OperationTimeoutSec 10
+}
+try {
+    Microsoft.PowerShell.Core\Import-Module -Name "$PSHOME\Modules\CimCmdlets\CimCmdlets.psd1" -ErrorAction Stop
+    $before = @(Read-OffloadSettings)
+    if ($before.Count -ne 1 -or $before[0].$property -isnot [byte] -or
+        $before[0].InstanceID -isnot [string] -or [string]::IsNullOrEmpty($before[0].InstanceID)) { exit 21 }
+    if ($before[0].$property -eq 1) { exit 20 }
+    if ($before[0].$property -ne 0) { exit 21 }
+    $current = @(Read-OffloadSettings)
+    if ($current.Count -ne 1 -or $current[0].InstanceID -cne $before[0].InstanceID -or
+        $current[0].$property -isnot [byte]) { exit 21 }
+    if ($current[0].$property -eq 1) { exit 20 }
+    if ($current[0].$property -ne 0) { exit 21 }
+} catch { exit 21 }
+try {
+    $change = @{}
+    $change[$property] = [byte]1
+    $null = CimCmdlets\Set-CimInstance -InputObject $current[0] -Property $change -OperationTimeoutSec 10
+    $after = @(Read-OffloadSettings)
+    if ($after.Count -eq 1 -and $after[0].InstanceID -ceq $before[0].InstanceID -and
+        $after[0].$property -is [byte] -and $after[0].$property -eq 1) { exit 0 }
+} catch {}
+exit 22
+)OFFLOAD";
 
 constexpr wchar_t kEnrollmentScript[] = LR"ENROLL(
 $ErrorActionPreference = 'Stop'
@@ -187,6 +225,41 @@ std::wstring RepairArguments() {
     return Arguments(stable);
 }
 
+TaskDescriptor TcpTask() {
+    return {kTaskName, kTaskUri, kTaskDescription, RepairArguments()};
+}
+
+TaskDescriptor OffloadTask(PassiveOptimization optimization) {
+    const bool rss = optimization == PassiveOptimization::Rss;
+    const auto script = std::wstring(rss ? L"$property='ReceiveSideScaling'\n" :
+        L"$property='ReceiveSegmentCoalescing'\n") + kOffloadScript;
+    std::wstring stable;
+    for (const wchar_t ch : script) {
+        if (ch != L'\r' && ch != L'\0') stable.push_back(ch);
+    }
+    return rss ? TaskDescriptor{L"LinkSteady-AutoRSS", L"\\LinkSteady-AutoRSS",
+        L"LinkSteady automatic maintenance for Windows global Receive Side Scaling.", Arguments(stable)} :
+        TaskDescriptor{L"LinkSteady-AutoRSC", L"\\LinkSteady-AutoRSC",
+        L"LinkSteady automatic maintenance for Windows global Receive Segment Coalescing.", Arguments(stable)};
+}
+
+std::wstring EnrollmentArguments(const TaskDescriptor& task, bool enable, bool offload) {
+    if (task.arguments.empty()) return {};
+    auto enrollment = std::wstring(kEnrollmentScript);
+    if (offload) {
+        const auto limit = enrollment.find(L"'PT30S'");
+        const auto interval = enrollment.find(L"'PT5M'");
+        if (limit == std::wstring::npos || interval == std::wstring::npos) return {};
+        enrollment.replace(limit, 7, L"'PT60S'");
+        enrollment.replace(interval, 6, L"'PT15M'");
+    }
+    const auto script = std::wstring(L"$name='") + task.name + L"'\n$uri='" + task.uri +
+        L"'\n$source='" + kTaskSource + L"'\n$description='" + task.description +
+        L"'\n$enable=" + (enable ? L"$true" : L"$false") +
+        L"\n$repairArguments='" + task.arguments + L"'\n" + enrollment;
+    return Arguments(script);
+}
+
 bool Equal(BSTR value, const wchar_t* expected, bool ignoreCase = false) {
     return value && CompareStringOrdinal(value, static_cast<int>(SysStringLen(value)), expected, -1,
                                          ignoreCase ? TRUE : FALSE) == CSTR_EQUAL;
@@ -194,9 +267,9 @@ bool Equal(BSTR value, const wchar_t* expected, bool ignoreCase = false) {
 
 enum class TaskOwnership { Owned, Foreign, Unavailable };
 
-TaskOwnership ReadTaskOwnership(IRegisteredTask* task) {
+TaskOwnership ReadTaskOwnership(IRegisteredTask* task, const TaskDescriptor& expected) {
     const auto system = SystemDirectory();
-    const auto args = RepairArguments();
+    const auto& args = expected.arguments;
     if (system.empty() || args.empty()) return TaskOwnership::Unavailable;
     ComPtr<ITaskDefinition> definition;
     ComPtr<IRegistrationInfo> info;
@@ -205,8 +278,8 @@ TaskOwnership ReadTaskOwnership(IRegisteredTask* task) {
         FAILED(definition->get_RegistrationInfo(info.GetAddressOf())) ||
         FAILED(info->get_URI(&uri.value)) || FAILED(info->get_Source(&source.value)) ||
         FAILED(info->get_Description(&description.value))) return TaskOwnership::Unavailable;
-    if (!Equal(uri.value, kTaskUri) || !Equal(source.value, kTaskSource) ||
-        !Equal(description.value, kTaskDescription)) return TaskOwnership::Foreign;
+    if (!Equal(uri.value, expected.uri) || !Equal(source.value, kTaskSource) ||
+        !Equal(description.value, expected.description)) return TaskOwnership::Foreign;
     ComPtr<IPrincipal> principal;
     Bstr user;
     TASK_LOGON_TYPE logon = TASK_LOGON_NONE;
@@ -267,7 +340,8 @@ bool SetStartup(bool enabled) {
     return result == ERROR_SUCCESS && ReadStartup() == desired;
 }
 
-AutoRepairObservation ObserveAutoRepair() {
+namespace {
+AutoRepairObservation ObserveTask(const TaskDescriptor& expected) {
     AutoRepairObservation observed;
     ComApartment apartment;
     if (FAILED(apartment.result)) return observed;
@@ -277,7 +351,7 @@ AutoRepairObservation ObserveAutoRepair() {
                                IID_PPV_ARGS(service.GetAddressOf()))) ||
         FAILED(service->Connect(empty, empty, empty, empty))) return observed;
     const Bstr root(L"\\");
-    const Bstr exactPath(kTaskUri);
+    const Bstr exactPath(expected.uri);
     if (!root.value || !exactPath.value) return observed;
     ComPtr<ITaskFolder> folder;
     ComPtr<IRegisteredTask> task;
@@ -302,7 +376,7 @@ AutoRepairObservation ObserveAutoRepair() {
             observed.rootEnumeration = entry->get_Path(&entryPath.value);
             if (observed.rootEnumeration != S_OK || !entryPath.value) return observed;
             // A conflicting observation leaves absence unverified.
-            if (Equal(entryPath.value, kTaskUri, true)) {
+            if (Equal(entryPath.value, expected.uri, true)) {
                 observed.rootEnumeration = HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
                 return observed;
             }
@@ -311,7 +385,7 @@ AutoRepairObservation ObserveAutoRepair() {
         return observed;
     }
     if (observed.exactLookup != S_OK || !task) return observed;
-    switch (ReadTaskOwnership(task.Get())) {
+    switch (ReadTaskOwnership(task.Get(), expected)) {
     case TaskOwnership::Foreign: observed.state = SettingState::Foreign; return observed;
     case TaskOwnership::Unavailable: return observed;
     case TaskOwnership::Owned: break;
@@ -320,6 +394,15 @@ AutoRepairObservation ObserveAutoRepair() {
     if (FAILED(task->get_Enabled(&enabled))) return observed;
     observed.state = enabled ? SettingState::On : SettingState::Disabled;
     return observed;
+}
+}
+
+AutoRepairObservation ObserveAutoRepair() {
+    return ObserveTask(TcpTask());
+}
+
+AutoRepairObservation ObservePassiveOptimization(PassiveOptimization optimization) {
+    return ObserveTask(OffloadTask(optimization));
 }
 
 SettingState ReadAutoRepair() {
@@ -338,6 +421,14 @@ DWORD LaunchRepairOperation(HWND window, RepairOperation operation, HANDLE& proc
         executable = SystemPowerShell(system);
         arguments = Arguments(kEnableRssScript);
         if (arguments.empty()) return ERROR_INVALID_DATA;
+    } else if (operation == RepairOperation::EnableAutoRss || operation == RepairOperation::DisableAutoRss ||
+               operation == RepairOperation::EnableAutoRsc || operation == RepairOperation::DisableAutoRsc) {
+        const bool rss = operation == RepairOperation::EnableAutoRss || operation == RepairOperation::DisableAutoRss;
+        const bool enable = operation == RepairOperation::EnableAutoRss || operation == RepairOperation::EnableAutoRsc;
+        const auto task = OffloadTask(rss ? PassiveOptimization::Rss : PassiveOptimization::Rsc);
+        executable = SystemPowerShell(system);
+        arguments = EnrollmentArguments(task, enable, true);
+        if (arguments.empty()) return ERROR_INVALID_DATA;
     } else {
         if (operation != RepairOperation::Manual && operation != RepairOperation::Enable &&
             operation != RepairOperation::Disable) return ERROR_INVALID_PARAMETER;
@@ -345,12 +436,8 @@ DWORD LaunchRepairOperation(HWND window, RepairOperation operation, HANDLE& proc
         arguments = RepairArguments();
         if (arguments.empty()) return ERROR_INVALID_DATA;
         if (operation != RepairOperation::Manual) {
-            // Only fixed literals and the base64 of kRestoreScript enter this script.
-            const auto script = std::wstring(L"$name='") + kTaskName + L"'\n$uri='" + kTaskUri +
-                L"'\n$source='" + kTaskSource + L"'\n$description='" + kTaskDescription +
-                L"'\n$enable=" + (operation == RepairOperation::Enable ? L"$true" : L"$false") +
-                L"\n$repairArguments='" + arguments + L"'\n" + kEnrollmentScript;
-            arguments = Arguments(script);
+            // Preserve the original fixed TCP enrollment parameters and payload.
+            arguments = EnrollmentArguments(TcpTask(), operation == RepairOperation::Enable, false);
             if (arguments.empty()) return ERROR_INVALID_DATA;
         }
     }

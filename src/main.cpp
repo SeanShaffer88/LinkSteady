@@ -22,7 +22,7 @@ constexpr UINT kTray = WM_APP + 1, kNetwork = WM_APP + 2, kChecked = WM_APP + 3,
 constexpr UINT_PTR kTrafficTimer = 1;
 enum Menu : UINT { Check = 1, Restore, Startup, AutoRepair, NetworkSettings, Exit, FlushDns, RenewDhcp, ProxySettings,
                    CopyLocalIp, CopyPublicIp, MeasureTraffic, CheckConnection, CopyDiagnostics,
-                   ShowWifi, CheckLatency, CompareDns, EnableRss };
+                   ShowWifi, CheckLatency, CompareDns, EnableRss, MaintainRss, MaintainRsc };
 enum class TrayProbe { None, Wifi, Latency, Dns };
 
 struct State {
@@ -455,6 +455,37 @@ void ToggleAutoRepair(HWND window) {
         StartOperation(window, enable ? RepairOperation::Enable : RepairOperation::Disable);
 }
 
+void TogglePassiveOptimization(HWND window, PassiveOptimization feature) {
+    if (OperationPending()) return;
+    const auto observed = ObservePassiveOptimization(feature);
+    if (observed.state != SettingState::On && observed.state != SettingState::Off &&
+        observed.state != SettingState::Disabled) return;
+    const bool enable = observed.state == SettingState::Off;
+    const bool rss = feature == PassiveOptimization::Rss;
+    const auto path = rss ? L"\\LinkSteady-AutoRSS" : L"\\LinkSteady-AutoRSC";
+    std::wstring message;
+    if (enable) {
+        message = rss ? L"Maintain Receive Side Scaling for this PC?\n\n"
+                      : L"Maintain Receive Segment Coalescing for this PC?\n\n";
+        message += rss
+            ? L"RSS can distribute receive processing across CPU cores on compatible adapters. Benefits depend on hardware and workload. "
+            : L"RSC can improve receive throughput by combining packets, but it may increase latency. Benefits depend on hardware and workload. ";
+        message += L"Windows will check the system-wide setting in about one minute and every 15 minutes, "
+            L"and enable it only when it is explicitly disabled. The scheduled task keeps running after LinkSteady exits. "
+            L"Turn this option off before removing the app. Administrator approval is required.";
+    } else {
+        message = std::wstring(L"Remove ") + path + L" from Task Scheduler?\n\n"
+            L"A check already running may finish. Removing the task stops future maintenance and leaves the configured setting in place. "
+            L"Administrator approval is required.";
+    }
+    if (MessageBoxW(window, message.c_str(), kEnrollmentTitle,
+                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
+    const auto operation = rss
+        ? (enable ? RepairOperation::EnableAutoRss : RepairOperation::DisableAutoRss)
+        : (enable ? RepairOperation::EnableAutoRsc : RepairOperation::DisableAutoRsc);
+    StartOperation(window, operation);
+}
+
 void ToggleStartup(HWND window) {
     const auto current = ReadStartup();
     if ((current != SettingState::On && current != SettingState::Off) || !SetStartup(current == SettingState::Off))
@@ -560,6 +591,31 @@ void FinishRepair(HWND window) {
         }
         return;
     }
+    if (state.repairOperation == RepairOperation::EnableAutoRss ||
+        state.repairOperation == RepairOperation::DisableAutoRss ||
+        state.repairOperation == RepairOperation::EnableAutoRsc ||
+        state.repairOperation == RepairOperation::DisableAutoRsc) {
+        const bool rss = state.repairOperation == RepairOperation::EnableAutoRss ||
+                         state.repairOperation == RepairOperation::DisableAutoRss;
+        const bool enabling = state.repairOperation == RepairOperation::EnableAutoRss ||
+                              state.repairOperation == RepairOperation::EnableAutoRsc;
+        const auto path = rss ? L"\\LinkSteady-AutoRSS" : L"\\LinkSteady-AutoRSC";
+        const auto report = ObservePassiveOptimization(rss ? PassiveOptimization::Rss : PassiveOptimization::Rsc);
+        if (VerifiedAutoRepairChange(state.repairOperation, code, report.state)) {
+            const auto message = enabling
+                ? std::wstring(L"Scheduled ") + (rss ? L"RSS" : L"RSC") + L" maintenance is enabled. Windows will check in about one minute and every 15 minutes."
+                : std::wstring(L"Task Scheduler confirmed that ") + path + L" is gone.";
+            Inform(window, message.c_str(), MB_ICONINFORMATION, kEnrollmentTitle);
+            return;
+        }
+        wchar_t details[440]{};
+        swprintf_s(details, L"LinkSteady could not verify the requested maintenance change.\n\nTask: %ls\n"
+                            L"Helper exit: %lu\nExact lookup: 0x%08lX\nRoot enumeration: 0x%08lX",
+                    path, code, static_cast<unsigned long>(report.exactLookup),
+                    static_cast<unsigned long>(report.rootEnumeration));
+        Inform(window, details, MB_ICONWARNING, kEnrollmentTitle);
+        return;
+    }
     if (state.repairOperation != RepairOperation::Manual) {
         const auto report = ObserveAutoRepair();
         const auto observed = report.state;
@@ -663,6 +719,11 @@ void ShowMenu(HWND window, POINT at) {
         if (!AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(repairs), L"Network &repairs")) DestroyMenu(repairs);
     }
     if (const HMENU optimization = CreatePopupMenu()) {
+        AppendSetting(optimization, MaintainRss, ObservePassiveOptimization(PassiveOptimization::Rss).state,
+                      L"Maintain Receive Side &Scaling...", OperationPending());
+        AppendSetting(optimization, MaintainRsc, ObservePassiveOptimization(PassiveOptimization::Rsc).state,
+                      L"Maintain Receive Segment &Coalescing...", OperationPending());
+        AppendMenuW(optimization, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(optimization, MF_STRING | (OperationPending() ? MF_GRAYED : MF_ENABLED),
                     EnableRss, L"Enable &Receive Side Scaling...");
         AppendMenuW(optimization, probeFlags, CompareDns,
@@ -687,6 +748,8 @@ void ShowMenu(HWND window, POINT at) {
     case CheckLatency: StartTrayProbe(window, TrayProbe::Latency); break;
     case CompareDns: StartTrayProbe(window, TrayProbe::Dns); break;
     case EnableRss: EnableReceiveSideScaling(window); break;
+    case MaintainRss: TogglePassiveOptimization(window, PassiveOptimization::Rss); break;
+    case MaintainRsc: TogglePassiveOptimization(window, PassiveOptimization::Rsc); break;
     case CopyDiagnostics: CopyConnectionDiagnostics(window); break;
     case MeasureTraffic: StartTrafficSample(window); break;
     case CopyLocalIp: CopyLocalAddress(window); break;
@@ -826,16 +889,22 @@ const char* SettingName(SettingState setting) {
 int StatusCommand() {
     const auto tcp = ReadTcpStatus();
     const auto task = ObserveAutoRepair();
+    const auto autoRss = ObservePassiveOptimization(PassiveOptimization::Rss);
+    const auto autoRsc = ObservePassiveOptimization(PassiveOptimization::Rsc);
     const auto startup = ReadStartup();
     const auto dhcp = ReadDhcpTarget();
-    char report[384]{};
+    char report[768]{};
     const int length = sprintf_s(report,
         "version=" LINKSTEADY_VERSION "\r\npid=%lu\r\n"
         "task=\\LinkSteady-AutoRepair\r\n"
         "taskState=%s\r\nexactLookup=0x%08lX\r\nrootEnumeration=0x%08lX\r\n"
+        "autoRssTask=\\LinkSteady-AutoRSS\r\nautoRssState=%s\r\nautoRssExactLookup=0x%08lX\r\nautoRssRootEnumeration=0x%08lX\r\n"
+        "autoRscTask=\\LinkSteady-AutoRSC\r\nautoRscState=%s\r\nautoRscExactLookup=0x%08lX\r\nautoRscRootEnumeration=0x%08lX\r\n"
         "startup=%s\r\nlocal=%d policy=%d effective=%d\r\nipv4DhcpRenewal=%s\r\n",
         GetCurrentProcessId(), task.state == SettingState::Off ? "absent" : SettingName(task.state),
         static_cast<unsigned long>(task.exactLookup), static_cast<unsigned long>(task.rootEnumeration),
+        SettingName(autoRss.state), static_cast<unsigned long>(autoRss.exactLookup), static_cast<unsigned long>(autoRss.rootEnumeration),
+        SettingName(autoRsc.state), static_cast<unsigned long>(autoRsc.exactLookup), static_cast<unsigned long>(autoRsc.rootEnumeration),
         SettingName(startup), tcp.local, tcp.policy, tcp.effective, dhcp.luid ? "eligible" : "unavailable");
     WriteDiagnostic(report, length);
     return tcp.available() && task.state != SettingState::Unavailable && startup != SettingState::Unavailable ? 0 : 2;

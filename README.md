@@ -2,7 +2,7 @@
 
 Windows x64 tray utility that checks Windows TCP receive auto-tuning and shows local link rates. Install with the **Setup.exe** release asset to add a Start menu shortcut, or extract **Portable.zip** and run `LinkSteady.exe` directly. Select its pulse icon in the Windows notification area or under hidden icons. Select **Check now** for a fresh reading or **Exit LinkSteady** to quit.
 
-Setup installs for the current user in `%LOCALAPPDATA%\Programs\LinkSteady` on x64 Windows 10 or later. Exit any running LinkSteady copy before installing, updating, or uninstalling. Uninstall from Windows **Installed apps**. The uninstaller clears **Start with Windows** when it points to the installed executable. Turn off **Automatically repair TCP auto-tuning** from the tray before uninstalling if you want to remove its shared Task Scheduler registration.
+Setup installs for the current user in `%LOCALAPPDATA%\Programs\LinkSteady` on x64 Windows 10 or later. Exit any running LinkSteady copy before installing, updating, or uninstalling. Uninstall from Windows **Installed apps**. The uninstaller clears **Start with Windows** when it points to the installed executable. Turn off **Automatically repair TCP auto-tuning**, **Maintain Receive Side Scaling**, and **Maintain Receive Segment Coalescing** from the tray before uninstalling to remove their shared Task Scheduler registrations.
 
 - **TCP auto-tuning** is the last completed read of the Windows Internet TCP profile. Opening the menu or changing route/interface state prompts a fresh read. Windows manages the receive window automatically when the setting is **Normal**. This is a throughput-related baseline; the app does not measure internet speed or diagnose every possible bottleneck.
 - **IPv4/IPv6 local link** shows the negotiated rates of each family’s lowest metric active default route when it is physical and unambiguous. Actual internet throughput also depends on the ISP, Wi-Fi conditions, VPN, destination, and congestion. Application traffic may use other routes.
@@ -17,7 +17,12 @@ Setup installs for the current user in `%LOCALAPPDATA%\Programs\LinkSteady` on x
 - **Start with Windows** registers this executable for your account’s next sign-in. Windows Startup Apps can independently suppress a registered item. Turn this setting off before moving or removing the executable, then turn it back on from the new location. If already moved, put it back temporarily to clear the stale entry, or remove the `LinkSteady` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` after confirming it points to your old copy.
 - **Automatically repair TCP auto-tuning** enables the machine-wide `\LinkSteady-AutoRepair` scheduled task after administrator approval. It runs independently of the tray. Windows schedules the first check about one minute after enabling, then every five minutes. The task restores only the Disabled, unmanaged Internet profile. Turn it off from the same menu before removing the app. An in-flight repair may finish after removal. To remove the task if the app is gone, identify `LinkSteady-AutoRepair` in Task Scheduler, verify its description and action, then delete it as administrator.
 
-The **Network Optimization** submenu provides two optional actions.
+The **Network Optimization** submenu provides independent maintenance preferences and manual actions.
+
+- **Maintain Receive Side Scaling** registers `\LinkSteady-AutoRSS` after administrator approval. Windows checks global RSS in about one minute and every 15 minutes, enabling it only when the provider explicitly reports Disabled. RSS can distribute receive processing across CPU cores on compatible adapters. Benefits depend on hardware and workload.
+- **Maintain Receive Segment Coalescing** independently registers `\LinkSteady-AutoRSC` with the same schedule and disabled-only guard. RSC can improve receive throughput by combining received packets, but it can increase latency. Review that tradeoff before enabling this preference. [Microsoft RSC guidance](https://learn.microsoft.com/en-us/windows-server/networking/technologies/network-subsystem/net-sub-choose-nic)
+
+Each maintenance preference starts off. Enabling it creates a machine-wide SYSTEM task with a fixed Windows PowerShell action, no app executable dependency, and a 60-second runtime limit. The tasks make local provider checks and send no probes. Each 15-minute check briefly starts PowerShell and consumes CPU and memory. The tray adds no polling timer. The tasks keep running after the tray exits. Removing one preference stops its future checks and leaves the resulting Windows setting in place. An in-flight check may finish. The other maintenance preference and TCP task have separate lifetimes. Windows must confirm exact task absence before LinkSteady reports removal. [Windows offload schema](https://learn.microsoft.com/en-us/windows/win32/fwp/wmi/nettcpipprov/msft-netoffloadglobalsetting)
 
 - **Enable Receive Side Scaling** asks for administrator approval to enable RSS when Windows reports it disabled. It is a system-wide setting that distributes receive processing across CPU cores on compatible adapters. LinkSteady reports success after Windows confirms the new state. The effect depends on the adapter and workload.
 - **Compare DNS Response Times** compares lookups for three fixed public hostnames through Windows-configured DNS and Cloudflare (`1.1.1.1`). The feature asks before sending queries and reports the responses it receives. It does not change DNS settings. Cloudflare can see the connection’s public IP address.
@@ -30,11 +35,11 @@ The **Network repairs** submenu provides three manual troubleshooting actions.
 
 Rizonesoft's [Complete Internet Repair](https://rizonesoft.com/downloads/complete-internet-repair/) inspired this grouping. LinkSteady uses [Windows DNS cache flushing](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/ipconfig), [Windows IP Helper lease renewal](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-iprenewaddress), and the [Windows proxy settings link](https://learn.microsoft.com/windows/uwp/launch-resume/launch-settings-app).
 
-Both optional settings start off. The startup value and the scheduled task are the only persistent app registrations. Status reads run with normal user privileges. The trusted system Windows PowerShell handles elevated operations. The scheduled task keeps its fixed repair code in its definition and uses no project or executable paths. The public IP lookup runs only after confirmation. A second launch leaves the tray instance in place.
+Startup and all automatic maintenance preferences start off. The startup value and three optional scheduled tasks are the persistent app registrations. Status reads run with normal user privileges. The trusted system Windows PowerShell handles elevated operations. Each scheduled task keeps its fixed maintenance code in its definition and uses no project or executable paths. The public IP lookup runs only after confirmation. A second launch leaves the tray instance in place.
 
-The Task Scheduler last result is `0x0` after verified repair, `0x14` for an expected skip, `0x15` if the settings provider could not be read, or `0x16` if a change could not be verified. The embedded repair code identifies the installed task. Before upgrading to a version with a new task payload, turn the old task off in the current version and re-enable it in the new version.
+For the TCP and passive offload maintenance payloads, the Task Scheduler last result is `0x0` after verified repair, `0x14` for an expected skip, `0x15` if the settings provider could not be read, or `0x16` if a change could not be verified. The embedded repair code identifies the installed task. Before upgrading to a version with a new task payload, turn the old task off in the current version and re-enable it in the new version.
 
-LinkSteady queries Task Scheduler again after you enable or remove the task. It confirms removal only when the exact lookup reports it missing and the root folder listing, including hidden tasks, agrees. The confirmation and result dialogs include the running app version. If the task is still registered or the outcome is unverified, refresh the root **Task Scheduler Library** to inspect `LinkSteady-AutoRepair`.
+LinkSteady queries Task Scheduler again after you enable or remove a task. It confirms removal only when the exact lookup reports it missing and the root folder listing, including hidden tasks, agrees. The confirmation and result dialogs include the running app version. If the task is still registered or the outcome is unverified, refresh the root **Task Scheduler Library** to inspect the reported task. If the app has already been removed, verify the description and Windows PowerShell action for each app-owned task before deleting it as administrator. The optional task names are `LinkSteady-AutoRepair`, `LinkSteady-AutoRSS`, and `LinkSteady-AutoRSC`.
 
 To revert a successful repair manually, first turn automatic repair off and verify that the Internet profile is still Normal and unmanaged. Run the following in **Windows PowerShell as Administrator**.
 
@@ -46,6 +51,24 @@ if ($row.Count -eq 1 -and $row[0].AutoTuningLevelLocal -eq 3 -and
     Get-NetTCPSetting -Setting Internet | Select-Object SettingName,AutoTuningLevelLocal
 }
 ```
+
+To return RSS or RSC to Disabled after enabling maintenance, first turn off its matching preference and confirm the task was removed. Then run only the relevant command below in **Windows PowerShell as Administrator**. These commands retain the single-instance and current-state guard.
+
+```powershell
+$row = @(Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetOffloadGlobalSetting)
+if ($row.Count -eq 1 -and $row[0].ReceiveSideScaling -is [byte] -and $row[0].ReceiveSideScaling -eq 1) {
+    Set-CimInstance -InputObject $row[0] -Property @{ReceiveSideScaling=[byte]0} -ErrorAction Stop
+}
+```
+
+```powershell
+$row = @(Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetOffloadGlobalSetting)
+if ($row.Count -eq 1 -and $row[0].ReceiveSegmentCoalescing -is [byte] -and $row[0].ReceiveSegmentCoalescing -eq 1) {
+    Set-CimInstance -InputObject $row[0] -Property @{ReceiveSegmentCoalescing=[byte]0} -ErrorAction Stop
+}
+```
+
+The user reported the 0.5.0 tools and sign-in startup verified. The new 0.6.0 passive maintenance behavior has not been exercised. Tests and sign-out were skipped for this development build.
 
 Build with x64 MSVC tools, the Windows SDK, and PowerShell 7.
 
@@ -59,7 +82,7 @@ Get-Content ./build/status.txt
 To package an existing x64 build, use Inno Setup 7 and a new output directory. The version must match the built executable.
 
 ```powershell
-pwsh -NoProfile -File ./package.ps1 -Version 0.5.0-beta.1 -IsccPath 'C:\Program Files\Inno Setup 7\ISCC.exe' -OutputDirectory ./out/0.5.0-beta.1
+pwsh -NoProfile -File ./package.ps1 -Version 0.6.0-beta.1 -IsccPath 'C:\Program Files\Inno Setup 7\ISCC.exe' -OutputDirectory ./out/0.6.0-beta.1
 ```
 
 Run the same build with `-TestIp` to check public response parsing offline.
