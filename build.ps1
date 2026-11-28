@@ -1,5 +1,5 @@
 #requires -Version 7.0
-param([string]$VcVarsPath, [switch]$TestStartup, [switch]$TestIp, [switch]$TestTraffic, [switch]$TestDiagnostics)
+param([string]$VcVarsPath, [switch]$TestStartup, [switch]$TestIp, [switch]$TestTraffic, [switch]$TestDiagnostics, [switch]$TestCli)
 $ErrorActionPreference = 'Stop'
 if (-not $VcVarsPath) {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
@@ -39,6 +39,13 @@ try {
             /SUBSYSTEM:WINDOWS /MACHINE:X64 /MANIFEST:NO /INCREMENTAL:NO /OPT:REF /OPT:ICF `
             user32.lib shell32.lib crypt32.lib taskschd.lib advapi32.lib dnsapi.lib @networkLibraries
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & $compiler /nologo /std:c++20 /W4 /WX /O1 /MT /EHsc /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN `
+            "$src\cli.cpp" "$src\network.cpp" /Fe:LinkSteadyCli.exe /link `
+            /SUBSYSTEM:CONSOLE /MACHINE:X64 /INCREMENTAL:NO /OPT:REF /OPT:ICF @networkLibraries
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        if ($TestCli) {
+            & "$PSScriptRoot\tests\Test-LinkSteadyCli.ps1" -ExePath "$build\LinkSteadyCli.exe"
+        }
         if ($TestStartup) {
             & $compiler /nologo /std:c++20 /W4 /WX /O1 /MT /EHsc /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN `
                 "$PSScriptRoot\tests\startup-fixture.cpp" "$src\maintenance.cpp" /Fe:LinkSteadyStartupFixture.exe /link `

@@ -95,3 +95,26 @@ Use `--status` in place of `--check` to include the executable version, diagnost
 The diagnostic returns 0 if the provider furnished a valid tuple, 2 if unavailable, or 64 for unknown arguments. A typical tuple is `local=3 policy=254 effective=0` (Normal, policy unconfigured, local value in effect). The executable is unsigned. The menu window class is `LinkSteady.TrayWindow`, its native tray callback is `WM_APP+1`, and the icon ID is 1.
 
 Windows documents [TCP tuning](https://learn.microsoft.com/en-us/windows-server/networking/technologies/network-subsystem/net-sub-performance-tuning-nics), [TCP profile data](https://learn.microsoft.com/en-us/windows/win32/fwp/wmi/nettcpipprov/msft-nettcpsetting), [taskbar integration](https://learn.microsoft.com/en-us/windows/win32/shell/taskbar), [startup registration](https://learn.microsoft.com/en-us/windows/win32/setupapi/run-and-runonce-registry-keys), and [scheduled task security](https://learn.microsoft.com/en-us/windows/win32/taskschd/security-contexts-for-running-tasks).
+
+## Read network status from the command line
+
+Run `pwsh -File build.ps1 -TestCli` to build the app and check the console tool.
+From the checkout, run:
+
+```powershell
+.\build\LinkSteadyCli.exe status --json
+.\build\LinkSteadyCli.exe wifi --json
+```
+
+Each command prints one JSON object. `status` reads the default routes and TCP
+auto-tuning through Windows. The local tuning levels are 0 (Disabled), 1
+(Highly restricted), 2 (Restricted), 3 (Normal), and 4 (Experimental).
+`wifi` reads the current default-route Wi-Fi adapter if Windows identifies one.
+Missing readings are reported as `null`; they don't mean the connection is down.
+Link speeds are negotiated rates, not a speed test.
+
+These commands do not send probes, read IP addresses or Wi-Fi names, or change
+settings. Ping, DNS and HTTPS checks, public IP, traffic sampling, repairs,
+startup, and scheduled maintenance remain in the tray app. The console tool
+currently builds from source; the installer and portable release still contain
+the tray app only.
