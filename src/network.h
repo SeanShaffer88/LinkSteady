@@ -17,6 +17,7 @@ TcpStatus ReadTcpStatus();
 std::wstring DescribeTcp(TcpStatus status);
 std::wstring DescribeLink(ADDRESS_FAMILY family);
 std::wstring ReadLocalIp();
+bool ReadTuningAdapter(GUID& adapter, std::wstring& alias);
 std::wstring ReadPublicIp();
 std::wstring ParsePublicIpResponse(std::string_view body);
 

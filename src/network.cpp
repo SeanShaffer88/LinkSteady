@@ -223,6 +223,22 @@ bool DisableHttpFeatures(HINTERNET request) {
 
 }
 
+bool ReadTuningAdapter(GUID& guid, std::wstring& alias) {
+    guid = {};
+    alias.clear();
+    MIB_IF_ROW2 adapter{};
+    auto choice = FindDefaultAdapter(AF_INET, adapter, true);
+    if (choice == RouteChoice::None) {
+        adapter = {};
+        choice = FindDefaultAdapter(AF_INET6, adapter, true);
+    }
+    if (choice != RouteChoice::Found || !adapter.InterfaceAndOperStatusFlags.HardwareInterface ||
+        (adapter.Type != IF_TYPE_ETHERNET_CSMACD && adapter.Type != IF_TYPE_IEEE80211)) return false;
+    guid = adapter.InterfaceGuid;
+    alias = adapter.Alias;
+    return true;
+}
+
 std::wstring ParsePublicIpResponse(std::string_view body) {
     constexpr size_t maxBody = 64;
     if (body.empty() || body.size() > maxBody) return {};
