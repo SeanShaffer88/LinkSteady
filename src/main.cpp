@@ -1,6 +1,8 @@
 #include "network.h"
 #include "dns_compare.h"
 #include "maintenance.h"
+#include "adapter_tuning.h"
+#include "tcp_tuning.h"
 #include "version.h"
 #include <shellapi.h>
 #include <iphlpapi.h>
@@ -22,7 +24,8 @@ constexpr UINT kTray = WM_APP + 1, kNetwork = WM_APP + 2, kChecked = WM_APP + 3,
 constexpr UINT_PTR kTrafficTimer = 1;
 enum Menu : UINT { Check = 1, Restore, Startup, AutoRepair, NetworkSettings, Exit, FlushDns, RenewDhcp, ProxySettings,
                    CopyLocalIp, CopyPublicIp, MeasureTraffic, CheckConnection, CopyDiagnostics,
-                   ShowWifi, CheckLatency, CompareDns, EnableRss, MaintainRss, MaintainRsc };
+                   ShowWifi, CheckLatency, CompareDns, EnableRss, MaintainRss, MaintainRsc, AdapterOptions, TcpOptions,
+                   BandwidthSettings, BackgroundSettings, StartupSettings, WifiSettings, EthernetSettings, DriverSettings };
 enum class TrayProbe { None, Wifi, Latency, Dns };
 
 struct State {
@@ -34,6 +37,7 @@ struct State {
     TcpStatus status;
     bool checking = false, showResult = false, menuOpen = false, recheck = false;
     bool renewingLease = false;
+    bool editorPending = false;
     bool checkedOnce = false;
     bool iconAdded = false, iconV4 = false;
     std::atomic_bool networkQueued{};
@@ -334,8 +338,8 @@ void StartTrayProbe(HWND window, TrayProbe operation) {
     if (operation != TrayProbe::Wifi) {
         const auto prompt = operation == TrayProbe::Dns
             ? std::wstring(L"Compare DNS response times?\n\nLinkSteady will look up www.microsoft.com, "
-                L"www.cloudflare.com, and www.iana.org using Windows-configured DNS and Cloudflare (1.1.1.1). "
-                L"Both resolvers receive the lookups. Cloudflare can see the public IP address of this connection.")
+                L"www.cloudflare.com, and www.iana.org using Windows-configured DNS, Cloudflare (1.1.1.1), and Google (8.8.8.8). "
+                L"The resolvers receive the lookups. Cloudflare and Google can see the public IP address of this connection.")
             : L"Check latency?\n\nLinkSteady will send up to five IPv4 echo requests each to "
             L"the current gateway, if available, and Cloudflare (" + std::wstring(kLatencyAddress) +
             L"). Cloudflare can see the public IP address of this connection.";
@@ -436,6 +440,41 @@ void StartOperation(HWND window, RepairOperation operation) {
         Inform(window, L"Windows started the operation, but LinkSteady could not track its result. Reopen the menu to check its status.",
                MB_ICONWARNING);
         CheckTcp(window, false);
+    }
+}
+
+void OpenTuningEditor(HWND window, bool adapterEditor) {
+    if (OperationPending()) return;
+    GUID adapter{};
+    std::wstring alias;
+    if (adapterEditor && !ReadTuningAdapter(adapter, alias)) {
+        Inform(window, L"A single active physical default-route adapter is required.", MB_ICONWARNING);
+        return;
+    }
+    const auto title = adapterEditor ? L"Adapter Advanced Settings" : L"TCP Options";
+    const auto prompt = adapterEditor
+        ? std::wstring(L"Open advanced settings for ") + alias + L"?\n\n"
+          L"The editor shows driver-supported values and asks before applying one. Changes may need an adapter restart. "
+          L"Administrator approval is required."
+        : std::wstring(L"Open TCP options for the Windows Internet profile?\n\n"
+          L"You can inspect and explicitly enable or disable ECN and scaling heuristics. "
+          L"Effects depend on the network. Administrator approval is required.");
+    if (MessageBoxW(window, prompt.c_str(), title, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
+    const auto error = adapterEditor ? LaunchAdapterTuning(window, adapter, state.repairProcess)
+                                    : LaunchTcpTuning(window, state.repairProcess);
+    if (error != ERROR_SUCCESS) {
+        Inform(window, error == ERROR_CANCELLED ? L"Windows approval was canceled." : L"Windows could not open the editor.",
+               MB_ICONWARNING, title);
+        return;
+    }
+    state.editorPending = true;
+    if (!RegisterWaitForSingleObject(&state.repairWait, state.repairProcess, RepairComplete, window,
+                                     INFINITE, WT_EXECUTEONLYONCE)) {
+        CloseHandle(state.repairProcess);
+        state.repairProcess = nullptr;
+        state.editorPending = false;
+        Inform(window, L"The editor opened, but LinkSteady could not track its window. Finish or close the editor before opening another.",
+               MB_ICONWARNING, title);
     }
 }
 
@@ -574,6 +613,12 @@ void FinishRepair(HWND window) {
     if (state.repairWait) UnregisterWaitEx(state.repairWait, INVALID_HANDLE_VALUE);
     CloseHandle(state.repairProcess);
     state.repairWait = state.repairProcess = nullptr;
+    if (state.editorPending) {
+        state.editorPending = false;
+        if (code != 0) Inform(window, L"The settings editor reported an error. Its dialog contains the available details.", MB_ICONWARNING);
+        CheckTcp(window, false);
+        return;
+    }
     if (state.repairOperation == RepairOperation::FlushDns) {
         if (code == 0) Inform(window, L"Windows cleared its DNS resolver cache.");
         else {
@@ -719,6 +764,9 @@ void ShowMenu(HWND window, POINT at) {
         if (!AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(repairs), L"Network &repairs")) DestroyMenu(repairs);
     }
     if (const HMENU optimization = CreatePopupMenu()) {
+        const UINT editorFlags = MF_STRING | (OperationPending() ? MF_GRAYED : MF_ENABLED);
+        AppendMenuW(optimization, editorFlags, AdapterOptions, L"Adapter Advanced Settings...");
+        AppendMenuW(optimization, editorFlags, TcpOptions, L"TCP Options (ECN and Heuristics)...");
         AppendSetting(optimization, MaintainRss, ObservePassiveOptimization(PassiveOptimization::Rss).state,
                       L"Maintain Receive Side &Scaling...", OperationPending());
         AppendSetting(optimization, MaintainRsc, ObservePassiveOptimization(PassiveOptimization::Rsc).state,
@@ -731,6 +779,15 @@ void ShowMenu(HWND window, POINT at) {
         if (!AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(optimization), L"Network Optimi&zation"))
             DestroyMenu(optimization);
     }
+    if (const HMENU settings = CreatePopupMenu()) {
+        AppendMenuW(settings, MF_STRING, BandwidthSettings, L"Delivery Optimization Bandwidth");
+        AppendMenuW(settings, MF_STRING, BackgroundSettings, L"Installed Apps and Background Permissions");
+        AppendMenuW(settings, MF_STRING, StartupSettings, L"Startup Apps");
+        AppendMenuW(settings, MF_STRING, WifiSettings, L"Wi-Fi, DNS, and Metered Settings");
+        AppendMenuW(settings, MF_STRING, EthernetSettings, L"Ethernet, DNS, and Metered Settings");
+        AppendMenuW(settings, MF_STRING, DriverSettings, L"Optional Driver Updates");
+        if (!AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(settings), L"Windows Bandwidth and Device Settings")) DestroyMenu(settings);
+    }
     AppendMenuW(menu, MF_STRING, NetworkSettings, L"Open Windows &network settings");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, Exit, L"E&xit LinkSteady");
@@ -742,6 +799,14 @@ void ShowMenu(HWND window, POINT at) {
     Shell_NotifyIconW(NIM_SETFOCUS, &state.icon);
     DestroyMenu(menu);
     switch (command) {
+    case AdapterOptions: OpenTuningEditor(window, true); break;
+    case TcpOptions: OpenTuningEditor(window, false); break;
+    case BandwidthSettings: OpenSettings(window, L"ms-settings:delivery-optimization-advanced"); break;
+    case BackgroundSettings: OpenSettings(window, L"ms-settings:appsfeatures"); break;
+    case StartupSettings: OpenSettings(window, L"ms-settings:startupapps"); break;
+    case WifiSettings: OpenSettings(window, L"ms-settings:network-wifi"); break;
+    case EthernetSettings: OpenSettings(window, L"ms-settings:network-ethernet"); break;
+    case DriverSettings: OpenSettings(window, L"ms-settings:windowsupdate-optionalupdates"); break;
     case Check: CheckTcp(window, true); break;
     case CheckConnection: StartConnectionCheck(window); break;
     case ShowWifi: StartTrayProbe(window, TrayProbe::Wifi); break;

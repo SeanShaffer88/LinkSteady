@@ -1,5 +1,12 @@
 # LinkSteady specification
 
+## Windows tuning controls
+
+- Expose individual driver-advertised advanced properties on one unambiguous active physical default-route adapter. Bind to its GUID and revalidate identity/current value before writing one property with NoRestart and configured-value readback. Explain power, memory, CPU, latency and link-compatibility tradeoffs.
+- Offer explicit Enabled and Disabled choices for ECN and scaling heuristics on the unmanaged Internet profile. Revalidate singleton identity and byte values before each write and verify readback. Closing an editor is not a repair-success claim.
+- Compare Windows DNS, Cloudflare and Google with identical fixed public hostnames, consent, bounded cancellation lifetimes and provider-order rotation.
+- Provide Windows settings shortcuts for bandwidth, background/startup apps, DNS/metered connections and optional driver updates. Keep one installer EXE and one portable ZIP per release. Runtime tests and sign-out are excluded for this beta by user instruction.
+
 Deliver a native Windows x64 tray utility using MSVC, Windows SDK and the static C++ runtime. Offer monitoring at normal user privilege. Keep optional Windows registrations off until selected explicitly.
 
 - Use the native taskbar menu, with pointer and keyboard activation. Show the Internet TCP template and the negotiated local link rates for the active default routes. Never label either rate as achieved internet throughput.

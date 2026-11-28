@@ -41,7 +41,7 @@ void WINAPI FinishQuery(void* context, DNS_QUERY_RESULT*) {
     query->Release();
 }
 
-std::optional<ULONGLONG> Resolve(const wchar_t* name, bool compareCloudflare) {
+std::optional<ULONGLONG> Resolve(const wchar_t* name, DWORD resolverAddress) {
     const auto release = [](Query* query) { query->Release(); };
     const std::unique_ptr<Query, decltype(release)> query(new (std::nothrow) Query, release);
     if (!query || !query->complete) return std::nullopt;
@@ -52,10 +52,10 @@ std::optional<ULONGLONG> Resolve(const wchar_t* name, bool compareCloudflare) {
     query->request.pQueryCompletionCallback = FinishQuery;
     query->request.pQueryContext = query.get();
     query->result.Version = DNS_QUERY_RESULTS_VERSION1;
-    if (compareCloudflare) {
+    if (resolverAddress) {
         SOCKADDR_IN endpoint{};
         endpoint.sin_family = AF_INET;
-        endpoint.sin_addr.s_addr = htonl(0x01010101UL);
+        endpoint.sin_addr.s_addr = htonl(resolverAddress);
         query->servers.MaxCount = 1;
         query->servers.AddrCount = 1;
         query->servers.Family = AF_INET;
@@ -108,15 +108,17 @@ struct Samples {
 }
 
 std::wstring CompareDnsResponseTimes() {
-    Samples configured, cloudflare;
-    for (size_t index = 0; index < kPublicNames.size(); ++index) {
-        const auto name = kPublicNames[index];
-        // Alternate order so the same resolver does not always query first.
-        if (index % 2) cloudflare.Add(Resolve(name, true));
-        configured.Add(Resolve(name, false));
-        if (!(index % 2)) cloudflare.Add(Resolve(name, true));
+    std::array<Samples, 3> samples;
+    constexpr std::array<DWORD, 3> providers{0, 0x01010101UL, 0x08080808UL};
+    for (size_t nameIndex = 0; nameIndex < kPublicNames.size(); ++nameIndex) {
+        // Rotate the provider queried first for each shared public hostname.
+        for (size_t turn = 0; turn < providers.size(); ++turn) {
+            const auto provider = (turn + nameIndex) % providers.size();
+            samples[provider].Add(Resolve(kPublicNames[nameIndex], providers[provider]));
+        }
     }
-    return configured.Format(L"Windows-Configured Resolver") + L"\r\n\r\n" +
-        cloudflare.Format(L"Cloudflare (1.1.1.1)") +
+    return samples[0].Format(L"Windows-Configured Resolver") + L"\r\n\r\n" +
+        samples[1].Format(L"Cloudflare (1.1.1.1)") + L"\r\n\r\n" +
+        samples[2].Format(L"Google (8.8.8.8)") +
         L"\r\n\r\nThese timings reflect this small sample. DNS settings were not changed.";
 }

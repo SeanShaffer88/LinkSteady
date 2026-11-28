@@ -25,7 +25,31 @@ The **Network Optimization** submenu provides independent maintenance preference
 Each maintenance preference starts off. Enabling it creates a machine-wide SYSTEM task with a fixed Windows PowerShell action, no app executable dependency, and a 60-second runtime limit. The tasks make local provider checks and send no probes. Each 15-minute check briefly starts PowerShell and consumes CPU and memory. The tray adds no polling timer. The tasks keep running after the tray exits. Removing one preference stops its future checks and leaves the resulting Windows setting in place. An in-flight check may finish. The other maintenance preference and TCP task have separate lifetimes. Windows must confirm exact task absence before LinkSteady reports removal. [Windows offload schema](https://learn.microsoft.com/en-us/windows/win32/fwp/wmi/nettcpipprov/msft-netoffloadglobalsetting)
 
 - **Enable Receive Side Scaling** asks for administrator approval to enable RSS when Windows reports it disabled. It is a system-wide setting that distributes receive processing across CPU cores on compatible adapters. LinkSteady reports success after Windows confirms the new state. The effect depends on the adapter and workload.
-- **Compare DNS Response Times** compares lookups for three fixed public hostnames through Windows-configured DNS and Cloudflare (`1.1.1.1`). The feature asks before sending queries and reports the responses it receives. It does not change DNS settings. Cloudflare can see the connection’s public IP address.
+- **Compare DNS Response Times** compares three fixed public hostnames through Windows-configured DNS, Cloudflare (`1.1.1.1`), and Google (`8.8.8.8`). The feature asks before sending queries and reports the received responses. DNS settings stay unchanged. Both public providers can see the connecting public IP address.
+
+- **Adapter Advanced Settings** opens an administrator editor for the selected active physical adapter. It offers supported driver-advertised Energy Efficient Ethernet, interrupt moderation, receive/transmit buffer, speed/duplex, roaming, and preferred-band properties. Review each option's tradeoff and current value before Apply. LinkSteady verifies the configured value without restarting the adapter. Windows or the driver may require a restart before it takes effect. Previous values remain available for restoration while the editor is open.
+- **TCP Options (ECN and Heuristics)** opens an administrator editor for the unmanaged Windows Internet profile. Select ECN or scaling heuristics, choose Enabled or Disabled, and confirm the individual change. LinkSteady revalidates the profile before writing and reads back the configured value. Record the previous value and use the same editor to return to it.
+
+The **Windows Bandwidth and Device Settings** submenu opens Windows pages for Delivery Optimization bandwidth, installed-app background permissions, startup apps, Wi-Fi/Ethernet DNS and metered settings, and optional driver updates. Windows determines which controls are available on your edition and for each app or driver.
+
+### Coverage of the supplied Windows suggestions
+
+| Suggestion | LinkSteady support |
+| --- | --- |
+| Receive/transmit buffers, EEE, interrupt moderation | Individual driver-advertised values in Adapter Advanced Settings |
+| Speed and duplex | Driver-advertised choices with a link-compatibility warning |
+| Wi-Fi roaming and preferred band | Supported driver-advertised choices; channel and signal remain in Wi-Fi Details |
+| TCP auto-tuning and RSS | Existing manual repair and optional scheduled maintenance |
+| ECN and scaling heuristics | Explicit Enabled/Disabled controls with revalidation and readback |
+| DNS provider choice | Compare Windows, Cloudflare, and Google, then open Windows DNS settings |
+| DNS cache flush | Existing manual repair; the cache normally accelerates repeated lookups |
+| Metered connection, updates, background/startup apps, drivers | Windows settings shortcuts |
+| NetworkThrottlingIndex preset | Deferred pending workload and multimedia-responsiveness evaluation |
+| Universal Nagle/delayed-ACK registry preset | Deferred; TCP_NODELAY is an application/socket decision and delayed ACK needs environmental validation |
+| Disable QoS Packet Scheduler | Deferred; a general bandwidth improvement is unestablished |
+| Third-party TCP Optimizer | External software is not bundled or invoked |
+
+Microsoft documents [driver-advertised values](https://learn.microsoft.com/en-us/powershell/module/netadapter/get-netadapteradvancedproperty), [TCP option properties](https://learn.microsoft.com/en-us/windows/win32/fwp/wmi/nettcpipprov/msft-nettcpsetting), and [TCP_NODELAY](https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-tcp-socket-options). Effects depend on the driver, workload and network. Runtime tests and sign-out were skipped for this beta.
 
 The **Network repairs** submenu provides three manual troubleshooting actions.
 
@@ -68,7 +92,7 @@ if ($row.Count -eq 1 -and $row[0].ReceiveSegmentCoalescing -is [byte] -and $row[
 }
 ```
 
-The user reported the 0.5.0 tools and sign-in startup verified. The new 0.6.0 passive maintenance behavior has not been exercised. Tests and sign-out were skipped for this development build.
+The user reported the 0.5.0 tools and sign-in startup verified. The 0.6.0 passive maintenance behavior and the new 0.7.0 adapter/TCP editors, Google DNS comparison, and settings shortcuts have not been runtime verified. Tests and sign-out were skipped for this development build.
 
 Build with x64 MSVC tools, the Windows SDK, and PowerShell 7.
 
@@ -82,7 +106,7 @@ Get-Content ./build/status.txt
 To package an existing x64 build, use Inno Setup 7 and a new output directory. The version must match the built executable.
 
 ```powershell
-pwsh -NoProfile -File ./package.ps1 -Version 0.6.0-beta.1 -IsccPath 'C:\Program Files\Inno Setup 7\ISCC.exe' -OutputDirectory ./out/0.6.0-beta.1
+pwsh -NoProfile -File ./package.ps1 -Version 0.7.0-beta.1 -IsccPath 'C:\Program Files\Inno Setup 7\ISCC.exe' -OutputDirectory ./out/0.7.0-beta.1
 ```
 
 Run the same build with `-TestIp` to check public response parsing offline.
