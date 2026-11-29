@@ -5,7 +5,7 @@
 - Expose individual driver-advertised advanced properties on one unambiguous active physical default-route adapter. Bind to its GUID and revalidate identity/current value before writing one property with NoRestart and configured-value readback. Explain power, memory, CPU, latency and link-compatibility tradeoffs.
 - Offer explicit Enabled and Disabled choices for ECN and scaling heuristics on the unmanaged Internet profile. Revalidate singleton identity and byte values before each write and verify readback. Closing an editor is not a repair-success claim.
 - Compare Windows DNS, Cloudflare and Google with identical fixed public hostnames, consent, bounded cancellation lifetimes and provider-order rotation.
-- Provide Windows settings shortcuts for bandwidth, background/startup apps, DNS/metered connections and optional driver updates. Keep one installer EXE and one portable ZIP per release. Runtime tests and sign-out are excluded for this beta by user instruction.
+- Provide Windows settings shortcuts for bandwidth, background/startup apps, DNS/metered connections and optional driver updates. Keep one installer EXE and one portable ZIP per release. Development verification uses isolated fixtures and explicitly selected read-only host checks; disruptive repairs, installer execution, and sign-out require separately recorded scope.
 
 Deliver a native Windows x64 tray utility using MSVC, Windows SDK and the static C++ runtime. Offer monitoring at normal user privilege. Keep optional Windows registrations off until selected explicitly.
 
@@ -37,4 +37,4 @@ Run `pwsh -NoProfile -File ./build.ps1` to build. Add `-TestStartup` for a regis
 - Add separate opt-in Hardware Offload and ECN maintenance tasks with the existing ownership/removal and one-minute/15-minute schedule contracts. Explain restart and supported-path caveats; disable removes only the task. Preserve existing task payload bytes.
 - VPN Connection Advice reads Windows-selected IPv4/IPv6 example destination paths, adapter type, MTU and interface metric without probes or private client data. User chooses provider tips and official guide opening. Routing snapshots are limited by provider filtering and per-app routes.
 - Check Latency samples the Windows-selected public destination adapter, revalidates it before each echo, and keeps the existing route-change result invalidation. The gateway sample remains separately reported.
-- Tests, host configuration changes and sign-out are skipped for this build. New behavior remains runtime unverified.
+- The 0.8.0 release recorded user verification of its passive and VPN features. Development verification is described in `docs/verification.md`; offline fixtures do not establish live repair, VPN, installer, or sign-in behavior.

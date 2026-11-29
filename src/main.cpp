@@ -1,4 +1,5 @@
 #include "network.h"
+#include "background_work.h"
 #include "dns_compare.h"
 #include "maintenance.h"
 #include "adapter_tuning.h"
@@ -21,7 +22,7 @@ constexpr wchar_t kClass[] = L"LinkSteady.TrayWindow";
 constexpr UINT kIconId = 1;
 constexpr UINT kTray = WM_APP + 1, kNetwork = WM_APP + 2, kChecked = WM_APP + 3, kRepaired = WM_APP + 4,
                kLeaseRenewed = WM_APP + 5, kPublicIpReady = WM_APP + 6, kConnectionReady = WM_APP + 7,
-               kTrayProbeReady = WM_APP + 8;
+               kTrayProbeReady = WM_APP + 8, kTaskSettingsReady = WM_APP + 9;
 constexpr UINT_PTR kTrafficTimer = 1;
 enum Menu : UINT { Check = 1, Restore, Startup, AutoRepair, NetworkSettings, Exit, FlushDns, RenewDhcp, ProxySettings,
                    CopyLocalIp, CopyPublicIp, MeasureTraffic, CheckConnection, CopyDiagnostics,
@@ -37,7 +38,9 @@ struct State {
     HANDLE repairProcess = nullptr, repairWait = nullptr;
     RepairOperation repairOperation = RepairOperation::Manual;
     TcpStatus status;
-    bool checking = false, showResult = false, menuOpen = false, recheck = false;
+    RefreshState tcpRefresh, tasksRefresh;
+    bool showResult = false, menuOpen = false, tasksReady = false;
+    TaskSettingsSnapshot taskSettings;
     bool renewingLease = false;
     bool editorPending = false;
     bool checkedOnce = false;
@@ -51,6 +54,13 @@ struct State {
     ConnectionCheck connectionCheck;
     bool hasConnectionCheck = false;
 } state;
+
+BackgroundWork background;
+CompletionGate delivery;
+struct TaskLookup {
+    SRWLOCK lock = SRWLOCK_INIT;
+    TaskSettingsSnapshot result;
+} taskLookup;
 
 struct PublicIpLookup {
     std::atomic_bool pending{};
@@ -83,13 +93,15 @@ bool OperationPending() {
     return state.repairProcess || state.renewingLease;
 }
 
-DWORD WINAPI QueryTcp(void* context) {
-    const auto status = ReadTcpStatus();
+DWORD WINAPI QueryTcp(void*) {
+    const auto generation = state.networkGeneration.load();
+    TcpStatus status;
+    try { status = ReadTcpStatus(); } catch (...) {}
     const auto packed = status.available()
         ? static_cast<WPARAM>(status.local + 1) | (static_cast<WPARAM>(status.policy) << 8) |
           (static_cast<WPARAM>(status.effective) << 16)
         : 0;
-    PostMessageW(static_cast<HWND>(context), kChecked, packed, 0);
+    delivery.Post(kChecked, packed, static_cast<LPARAM>(generation));
     return 0;
 }
 
@@ -107,9 +119,8 @@ void UpdateTip() {
 
 void CheckTcp(HWND window, bool display) {
     state.showResult = state.showResult || display;
-    if (state.checking) return;
-    state.checking = QueueUserWorkItem(QueryTcp, window, WT_EXECUTEDEFAULT) != FALSE;
-    if (!state.checking) PostMessageW(window, kChecked, 0, 0);
+    if (!state.tcpRefresh.Request()) return;
+    if (!background.Submit(QueryTcp)) PostMessageW(window, kChecked, 0, static_cast<LPARAM>(state.networkGeneration.load()));
 }
 
 void AddIcon(HWND window) {
@@ -198,12 +209,13 @@ void CopyLocalAddress(HWND window) {
     else Inform(window, L"Could not copy the local IP address. Try again.", MB_ICONWARNING);
 }
 
-DWORD WINAPI QueryPublicIp(void* context) {
-    const auto address = ReadPublicIp();
+DWORD WINAPI QueryPublicIp(void*) {
+    std::wstring address;
+    try { address = ReadPublicIp(); } catch (...) {}
     AcquireSRWLockExclusive(&publicIp.lock);
     wcscpy_s(publicIp.address.data(), publicIp.address.size(), address.c_str());
     publicIp.ready = true;
-    if (!PostMessageW(static_cast<HWND>(context), kPublicIpReady, 0, 0)) {
+    if (!delivery.Post(kPublicIpReady)) {
         publicIp.ready = false;
         publicIp.pending.store(false);
     }
@@ -219,7 +231,7 @@ void CopyPublicAddress(HWND window) {
         kTitle, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
     publicIp.clipboardSequence = GetClipboardSequenceNumber();
     publicIp.pending.store(true);
-    if (!QueueUserWorkItem(QueryPublicIp, window, WT_EXECUTELONGFUNCTION)) {
+    if (!background.Submit(QueryPublicIp)) {
         publicIp.pending.store(false);
         Inform(window, L"Could not start the public IP lookup.", MB_ICONWARNING);
     }
@@ -255,10 +267,14 @@ ConnectionCheckAge LastConnectionAge(ULONG64 generation) {
 }
 
 DWORD WINAPI QueryConnection(void*) {
-    const auto result = ReadConnectionCheck();
+    ConnectionCheck result;
+    try { result = ReadConnectionCheck(); } catch (...) {
+        result.nameError = WSASYSCALLFAILURE;
+        result.httpsError = ERROR_GEN_FAILURE;
+    }
     AcquireSRWLockExclusive(&connectionLookup.lock);
     connectionLookup.result = result;
-    if (!connectionLookup.recipient || !PostMessageW(connectionLookup.recipient, kConnectionReady, 0, 0))
+    if (!connectionLookup.recipient || !delivery.Post(kConnectionReady))
         connectionLookup.pending.store(false);
     ReleaseSRWLockExclusive(&connectionLookup.lock);
     return 0;
@@ -276,7 +292,7 @@ void StartConnectionCheck(HWND window) {
     connectionLookup.recipient = window;
     connectionLookup.pending.store(true);
     ReleaseSRWLockExclusive(&connectionLookup.lock);
-    if (!QueueUserWorkItem(QueryConnection, nullptr, WT_EXECUTELONGFUNCTION)) {
+    if (!background.Submit(QueryConnection)) {
         connectionLookup.pending.store(false);
         Inform(window, L"Could not start the connection check.", MB_ICONWARNING, L"Check Connection");
         return;
@@ -307,19 +323,13 @@ DWORD WINAPI ReadTrayProbe(void*) {
     const auto operation = trayProbe.pending.load();
     WifiDetails wifi;
     LatencyCheck latency;
-    std::wstring dns;
-    if (operation == TrayProbe::Wifi) wifi = ReadWifiDetails();
-    if (operation == TrayProbe::Latency) latency = ReadLatency();
-    if (operation == TrayProbe::Dns) {
-        try {
-            dns = CompareDnsResponseTimes();
-        } catch (const std::bad_alloc&) {}
-    }
-    std::wstring vpn;
-    if (operation == TrayProbe::Vpn) {
-        try { vpn = ReadVpnAdvice(trayProbe.provider.load()); }
-        catch (const std::bad_alloc&) {}
-    }
+    std::wstring dns, vpn;
+    try {
+        if (operation == TrayProbe::Wifi) wifi = ReadWifiDetails();
+        if (operation == TrayProbe::Latency) latency = ReadLatency();
+        if (operation == TrayProbe::Dns) dns = CompareDnsResponseTimes();
+        if (operation == TrayProbe::Vpn) vpn = ReadVpnAdvice(trayProbe.provider.load());
+    } catch (...) {}
 
     AcquireSRWLockExclusive(&trayProbe.lock);
     trayProbe.wifi = wifi;
@@ -334,7 +344,7 @@ DWORD WINAPI ReadTrayProbe(void*) {
             ? L"LinkSteady could not read the VPN connection advice." : vpn.c_str();
         wcscpy_s(trayProbe.vpn.data(), trayProbe.vpn.size(), report);
     }
-    if (!trayProbe.recipient || !PostMessageW(trayProbe.recipient, kTrayProbeReady, 0, 0))
+    if (!trayProbe.recipient || !delivery.Post(kTrayProbeReady))
         trayProbe.pending.store(TrayProbe::None);
     ReleaseSRWLockExclusive(&trayProbe.lock);
     return 0;
@@ -367,7 +377,7 @@ void StartTrayProbe(HWND window, TrayProbe operation) {
     trayProbe.generation = state.networkGeneration.load();
     trayProbe.pending.store(operation);
     ReleaseSRWLockExclusive(&trayProbe.lock);
-    if (!QueueUserWorkItem(ReadTrayProbe, nullptr, WT_EXECUTELONGFUNCTION)) {
+    if (!background.Submit(ReadTrayProbe)) {
         trayProbe.pending.store(TrayProbe::None);
         Inform(window, L"Could not start the request.", MB_ICONWARNING, title);
     }
@@ -430,8 +440,8 @@ void CopyConnectionDiagnostics(HWND window) {
         MB_ICONWARNING, L"Copy Diagnostics");
 }
 
-void CALLBACK RepairComplete(void* context, BOOLEAN) {
-    PostMessageW(static_cast<HWND>(context), kRepaired, 0, 0);
+void CALLBACK RepairComplete(void*, BOOLEAN) {
+    delivery.Post(kRepaired);
 }
 
 void StartOperation(HWND window, RepairOperation operation);
@@ -594,9 +604,10 @@ struct LeaseRequest {
 };
 
 DWORD WINAPI RenewLease(void* context) {
-    const std::unique_ptr<LeaseRequest> request(static_cast<LeaseRequest*>(context));
-    const auto result = RenewDhcpLease(request->luid);
-    PostMessageW(request->window, kLeaseRenewed, result.error, result.requested ? 1 : 0);
+    const auto request = static_cast<LeaseRequest*>(context);
+    DhcpRenewalResult result;
+    try { result = RenewDhcpLease(request->luid); } catch (...) { result.error = ERROR_GEN_FAILURE; }
+    delivery.Post(kLeaseRenewed, result.error, result.requested ? 1 : 0);
     return 0;
 }
 
@@ -612,7 +623,7 @@ void RenewLeaseForConfirmedAdapter(HWND window) {
         L"?\n\nThe connection may briefly drop.";
     if (MessageBoxW(window, message.c_str(), kTitle, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
     auto* request = new (std::nothrow) LeaseRequest{window, target.luid};
-    state.renewingLease = request && QueueUserWorkItem(RenewLease, request, WT_EXECUTELONGFUNCTION);
+    state.renewingLease = request && background.Submit(RenewLease, request, [](void* value) noexcept { delete static_cast<LeaseRequest*>(value); });
     if (!state.renewingLease) {
         delete request;
         Inform(window, L"LinkSteady could not start lease renewal.", MB_ICONWARNING);
@@ -712,7 +723,7 @@ void FinishRepair(HWND window) {
         else if (state.repairOperation == RepairOperation::Disable) {
             if (code == 33) reason = L"Task Scheduler rejected the delete request.";
             else if (observed == SettingState::On) reason = L"The task is still enabled.";
-            else if (observed == SettingState::Disabled) reason = L"The task is disabled and still registered.";
+            else if (observed == SettingState::Disabled) reason = L"The task is still registered; it is disabled or its schedule needs attention.";
             else if (code == 34) reason = L"Task Scheduler still reported the task after the delete request.";
         }
         wchar_t details[420]{};
@@ -725,7 +736,7 @@ void FinishRepair(HWND window) {
     }
     state.status = {};
     state.checkedOnce = false;
-    state.recheck = state.checking;
+    state.tcpRefresh.dirty = state.tcpRefresh.pending;
     UpdateTip();
     CheckTcp(window, false);
     switch (code) {
@@ -750,17 +761,39 @@ void AppendSetting(HMENU menu, UINT command, SettingState status, const wchar_t*
     const auto text = std::wstring(name) +
         (status == SettingState::Foreign ? L" (name already in use)" :
          status == SettingState::Unavailable ? L" (unavailable)" :
-         status == SettingState::Disabled ? L" (disabled in Task Scheduler, remove...)" : L"");
+         status == SettingState::Disabled ? L" (disabled or needs attention, remove...)" : L"");
     const UINT checked = status == SettingState::On ? MF_CHECKED : MF_UNCHECKED;
     const UINT availability = busy || status == SettingState::Foreign || status == SettingState::Unavailable
         ? MF_GRAYED : MF_ENABLED;
     AppendMenuW(menu, MF_STRING | checked | availability, command, text.c_str());
 }
 
+DWORD WINAPI QueryTaskSettings(void*) {
+    TaskSettingsSnapshot result;
+    try { result = ReadTaskSettingsSnapshot(); } catch (...) {}
+    AcquireSRWLockExclusive(&taskLookup.lock);
+    taskLookup.result = result;
+    delivery.Post(kTaskSettingsReady);
+    ReleaseSRWLockExclusive(&taskLookup.lock);
+    return 0;
+}
+void RefreshTaskSettings(HWND window) {
+    if (!state.tasksRefresh.Request()) return;
+    if (!background.Submit(QueryTaskSettings)) PostMessageW(window, kTaskSettingsReady, 1, 0);
+}
+void ReceiveTaskSettings(HWND window, bool failed) {
+    if (state.tasksRefresh.Complete()) { RefreshTaskSettings(window); return; }
+    AcquireSRWLockExclusive(&taskLookup.lock);
+    state.taskSettings = failed ? TaskSettingsSnapshot{} : taskLookup.result;
+    ReleaseSRWLockExclusive(&taskLookup.lock);
+    state.tasksReady = true;
+}
+
 void ShowMenu(HWND window, POINT at) {
     if (state.menuOpen) return;
     state.menuOpen = true;
     CheckTcp(window, false);
+    RefreshTaskSettings(window);
     HMENU menu = CreatePopupMenu();
     if (!menu) {
         state.menuOpen = false;
@@ -790,7 +823,8 @@ void ShowMenu(HWND window, POINT at) {
     AppendMenuW(menu, MF_STRING | (state.status.repairable() && !OperationPending() ? MF_ENABLED : MF_GRAYED),
                 Restore, L"&Restore TCP auto-tuning to Normal...");
     AppendSetting(menu, Startup, ReadStartup(), L"&Start with Windows");
-    AppendSetting(menu, AutoRepair, ReadAutoRepair(), L"&Automatically repair TCP auto-tuning...", OperationPending());
+    if (!state.tasksReady) AppendMenuW(menu, label, 0, L"Checking Scheduled Maintenance...");
+    AppendSetting(menu, AutoRepair, state.taskSettings.tasks[0].state, L"&Automatically repair TCP auto-tuning...", OperationPending());
     if (const HMENU repairs = CreatePopupMenu()) {
         const UINT actionFlags = MF_STRING | (OperationPending() ? MF_GRAYED : MF_ENABLED);
         AppendMenuW(repairs, actionFlags, FlushDns, L"&Flush Windows DNS cache...");
@@ -802,13 +836,13 @@ void ShowMenu(HWND window, POINT at) {
         const UINT editorFlags = MF_STRING | (OperationPending() ? MF_GRAYED : MF_ENABLED);
         AppendMenuW(optimization, editorFlags, AdapterOptions, L"Adapter Advanced Settings...");
         AppendMenuW(optimization, editorFlags, TcpOptions, L"TCP Options (ECN and Heuristics)...");
-        AppendSetting(optimization, MaintainRss, ObservePassiveOptimization(PassiveOptimization::Rss).state,
+        AppendSetting(optimization, MaintainRss, state.taskSettings.tasks[1].state,
                       L"Maintain Receive Side &Scaling...", OperationPending());
-        AppendSetting(optimization, MaintainRsc, ObservePassiveOptimization(PassiveOptimization::Rsc).state,
+        AppendSetting(optimization, MaintainRsc, state.taskSettings.tasks[2].state,
                       L"Maintain Receive Segment &Coalescing...", OperationPending());
-        AppendSetting(optimization, MaintainOffload, ObservePassiveOptimization(PassiveOptimization::TaskOffload).state,
+        AppendSetting(optimization, MaintainOffload, state.taskSettings.tasks[3].state,
                       L"Maintain Hardware &Offload...", OperationPending());
-        AppendSetting(optimization, MaintainEcn, ObservePassiveOptimization(PassiveOptimization::Ecn).state,
+        AppendSetting(optimization, MaintainEcn, state.taskSettings.tasks[4].state,
                       L"Maintain Congestion Signaling (&ECN)...", OperationPending());
         AppendMenuW(optimization, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(optimization, MF_STRING | (OperationPending() ? MF_GRAYED : MF_ENABLED),
@@ -891,9 +925,9 @@ void ShowMenu(HWND window, POINT at) {
     state.menuOpen = false;
 }
 
-void NotifyNetwork(void* context) {
+void NotifyNetwork(void*) {
     state.networkGeneration.fetch_add(1);
-    if (!state.networkQueued.exchange(true) && !PostMessageW(static_cast<HWND>(context), kNetwork, 0, 0))
+    if (!state.networkQueued.exchange(true) && !delivery.Post(kNetwork))
         state.networkQueued.store(false);
 }
 void CALLBACK RouteChanged(void* context, PMIB_IPFORWARD_ROW2, MIB_NOTIFICATION_TYPE) { NotifyNetwork(context); }
@@ -931,9 +965,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         CheckTcp(window, false);
         return 0;
     case kChecked: {
-        state.checking = false;
-        if (state.recheck) {
-            state.recheck = false;
+        if (static_cast<ULONG64>(lp) != state.networkGeneration.load()) state.tcpRefresh.dirty = true;
+        if (state.tcpRefresh.Complete()) {
             CheckTcp(window, false);
             return 0;
         }
@@ -953,7 +986,13 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
-    case kRepaired: FinishRepair(window); return 0;
+    case kRepaired:
+        state.tasksReady = false;
+        state.taskSettings = {};
+        RefreshTaskSettings(window);
+        FinishRepair(window);
+        return 0;
+    case kTaskSettingsReady: ReceiveTaskSettings(window, wp != 0); return 0;
     case kPublicIpReady: ReportPublicAddress(window); return 0;
     case kConnectionReady: ReportConnectionCheck(window); return 0;
     case kTrayProbeReady: ReportTrayProbe(window); return 0;
@@ -965,6 +1004,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
         ExitTray(window);
         return 0;
     case WM_DESTROY:
+        delivery.Close();
+        background.Stop();
         AcquireSRWLockExclusive(&connectionLookup.lock);
         connectionLookup.recipient = nullptr;
         ReleaseSRWLockExclusive(&connectionLookup.lock);
@@ -1012,11 +1053,12 @@ const char* SettingName(SettingState setting) {
 
 int StatusCommand() {
     const auto tcp = ReadTcpStatus();
-    const auto task = ObserveAutoRepair();
-    const auto autoRss = ObservePassiveOptimization(PassiveOptimization::Rss);
-    const auto autoRsc = ObservePassiveOptimization(PassiveOptimization::Rsc);
-    const auto autoOffload = ObservePassiveOptimization(PassiveOptimization::TaskOffload);
-    const auto autoEcn = ObservePassiveOptimization(PassiveOptimization::Ecn);
+    const auto snapshot = ReadTaskSettingsSnapshot();
+    const auto task = snapshot.tasks[0];
+    const auto autoRss = snapshot.tasks[1];
+    const auto autoRsc = snapshot.tasks[2];
+    const auto autoOffload = snapshot.tasks[3];
+    const auto autoEcn = snapshot.tasks[4];
     const auto startup = ReadStartup();
     const auto dhcp = ReadDhcpTarget();
     char report[1536]{};
@@ -1067,6 +1109,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int) {
         CloseHandle(mutex);
         return 1;
     }
+    delivery.Open(window);
     AddIcon(window);
     if (!state.iconAdded) {
         Inform(window, L"The Windows notification area could not start LinkSteady.", MB_ICONWARNING);
@@ -1079,6 +1122,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int) {
     if (NotifyIpInterfaceChange(AF_UNSPEC, InterfaceChanged, window, FALSE, &state.interfaces) != NO_ERROR)
         state.interfaces = nullptr;
     CheckTcp(window, false);
+    RefreshTaskSettings(window);
 
     MSG msg{};
     BOOL result;
@@ -1086,6 +1130,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    if (result < 0 && IsWindow(window)) DestroyWindow(window);
+    background.Drain();
     CloseHandle(mutex);
     return result < 0 ? 1 : static_cast<int>(msg.wParam);
 }

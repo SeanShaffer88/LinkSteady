@@ -30,3 +30,4 @@ foreach ($report in @($statusOutput, $wifiOutput)) {
 $invalid = & $ExePath repair 2>$null
 if ($LASTEXITCODE -ne 2 -or $invalid) { throw 'An unsupported command did not fail closed.' }
 Write-Host 'LinkSteady console checks passed.'
+exit 0

@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <string>
+#include <array>
 
 enum class SettingState { Off, On, Disabled, Foreign, Unavailable };
 
@@ -17,6 +18,45 @@ SettingState ReadAutoRepair();
 
 enum class PassiveOptimization { Rss, Rsc, TaskOffload, Ecn };
 AutoRepairObservation ObservePassiveOptimization(PassiveOptimization optimization);
+
+
+// Ownership is separate: an owned but altered/disabled schedule stays removable.
+struct TaskScheduleEvidence {
+    bool singleTimeTrigger = false;
+    bool triggerEnabled = false;
+    bool startPresent = false;
+    bool noEndBoundary = false;
+    bool expectedInterval = false;
+    bool noRepetitionDuration = false;
+    bool settingsEnabled = false;
+    bool startWhenAvailable = false;
+    bool batteryAllowed = false;
+    bool noIdleRequirement = false;
+    bool noNetworkRequirement = false;
+    bool boundedRuntime = false;
+    bool ignoreOverlappingRuns = false;
+    bool noWake = false;
+    bool noDemandStart = false;
+    bool noStopAtDurationEnd = false;
+};
+constexpr bool ExpectedTaskSchedule(const TaskScheduleEvidence& value) noexcept {
+    return value.singleTimeTrigger && value.triggerEnabled && value.startPresent && value.noEndBoundary &&
+        value.expectedInterval && value.noRepetitionDuration && value.settingsEnabled && value.startWhenAvailable &&
+        value.batteryAllowed && value.noIdleRequirement && value.noNetworkRequirement && value.boundedRuntime &&
+        value.ignoreOverlappingRuns && value.noWake && value.noDemandStart && value.noStopAtDurationEnd;
+}
+struct TaskSettingsSnapshot {
+    std::array<AutoRepairObservation, 5> tasks{}; // TCP, RSS, RSC, Offload, ECN
+};
+TaskSettingsSnapshot ReadTaskSettingsSnapshot();
+constexpr bool MissingTask(HRESULT result) noexcept {
+    return result == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ||
+        result == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
+}
+constexpr AutoRepairObservation ConfirmTaskAbsence(HRESULT exact, HRESULT enumeration, bool conflict) noexcept {
+    return {MissingTask(exact) && enumeration == S_OK && !conflict ? SettingState::Off : SettingState::Unavailable,
+        exact, conflict ? HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS) : enumeration};
+}
 
 enum class RepairOperation {
     Manual, Enable, Disable, FlushDns, EnableRss,
