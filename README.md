@@ -134,7 +134,7 @@ The user verified the preceding tuning controls and the new 0.8.0 passive option
 
 ## Build from source
 
-For development checks, run `pwsh -NoProfile -File ./verify.ps1`. It builds in a temporary folder, runs isolated regression fixtures, and saves logs. Live Windows status checks require `-ReadOnlyHost`; network repairs and sign-out are excluded. See [Verification](docs/verification.md) for options and limits, and the [technical audit](docs/technical-audit.md) for architecture changes and remaining limits.
+For development checks, run `pwsh -NoProfile -File ./verify.ps1`. It builds in a temporary folder, runs isolated regression fixtures, and saves logs. Live Windows status checks require `-ReadOnlyHost`; network repairs and sign-out are excluded. See [Verification](https://github.com/SeanShaffer88/LinkSteady/blob/main/docs/verification.md) for options and limits, and the [technical audit](https://github.com/SeanShaffer88/LinkSteady/blob/main/docs/technical-audit.md) for architecture changes and remaining limits.
 
 You need PowerShell 7, Microsoft's 64-bit C++ build tools, and the Windows SDK. Run this from the source folder.
 

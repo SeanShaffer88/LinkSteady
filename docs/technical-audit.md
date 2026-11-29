@@ -12,6 +12,7 @@ This development audit covered every application source and header, the embedded
 | An enabled task could have an unusable or altered schedule. | Ownership and schedule health are checked separately. Altered owned tasks remain removable. Unreadable information remains unavailable. |
 | Verification required selecting separate switches and shared build output. | A single verification command uses an isolated scratch folder, bounded child execution, retained logs, and explicit opt-in for live local status reads. |
 | No repository CI or explicit compiler security policy existed. | Windows CI runs offline fixtures. Builds enable supported Windows memory and control-flow protections and reject an insufficient SDK with an actionable message. |
+| The older supported compiler rejected the large embedded adapter editor script. | Adjacent smaller literals preserve the original script while avoiding the compiler's per-literal size limit. |
 
 The native work owner, completion gate, and refresh state are application support code with small interfaces. They do not form a new separately distributed library. The menu mockup is in [menu-status-mockup.svg](menu-status-mockup.svg).
 
@@ -32,6 +33,7 @@ Closing the tray stops new work and closes result delivery immediately. Already-
 - [Windows thread-pool callback waiting](https://learn.microsoft.com/en-us/windows/win32/api/threadpoolapiset/nf-threadpoolapiset-waitforthreadpoolworkcallbacks)
 - [Microsoft control-flow protection](https://learn.microsoft.com/en-us/cpp/build/reference/guard-enable-control-flow-guard)
 - [Microsoft shadow-stack compatibility](https://learn.microsoft.com/en-us/cpp/build/reference/cetcompat)
+- [Microsoft per-literal size limit](https://learn.microsoft.com/en-us/cpp/error-messages/compiler-errors-1/compiler-error-c2026)
 - [GitHub Windows runner toolchain inventory](https://github.com/actions/runner-images/blob/main/images/windows/Windows2022-Readme.md)
 
 These sources establish API and toolchain contracts. The implementation and fixtures were written for this repository rather than copied from their examples.

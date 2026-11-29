@@ -144,11 +144,22 @@ try {
     foreach ($file in $payloads.Keys) {
         $source = Get-Content -LiteralPath (Join-Path $PSScriptRoot "src/$file") -Raw
         foreach ($delimiter in $payloads[$file]) {
-            $pattern = '(?s)LR"' + $delimiter + '\((.*?)\)' + $delimiter + '";'
-            $matches = [regex]::Matches($source, $pattern)
-            if ($matches.Count -ne 1) { throw "Expected exactly one $delimiter payload in $file." }
+            $literal = 'LR"' + $delimiter + '\(((?:(?!\)' + $delimiter + '"' + ').)*)\)' + $delimiter + '"'
+            if ($delimiter -eq 'EDITOR') {
+                # Adjacent C++ literals form one script; validate the declaration
+                # before joining so a missing or unrelated fragment fails closed.
+                $definition = [regex]::Matches($source,
+                    '(?s)constexpr\s+wchar_t\s+kEditor\[\]\s*=\s*((?:' + $literal + '\s*)+);')
+                if ($definition.Count -ne 1) { throw "Expected one adjacent $delimiter script definition in $file." }
+                $matches = [regex]::Matches($definition[0].Groups[1].Value, '(?s)' + $literal)
+                if ($matches.Count -ne 3) { throw 'Expected all three adapter editor script fragments.' }
+            } else {
+                $matches = [regex]::Matches($source, '(?s)' + $literal + ';')
+                if ($matches.Count -ne 1) { throw "Expected exactly one $delimiter payload in $file." }
+            }
+            $scriptText = ($matches | ForEach-Object { $_.Groups[1].Value }) -join ''
             $tokens = $null; $errors = $null
-            $null = [Management.Automation.Language.Parser]::ParseInput($matches[0].Groups[1].Value, [ref]$tokens, [ref]$errors)
+            $null = [Management.Automation.Language.Parser]::ParseInput($scriptText, [ref]$tokens, [ref]$errors)
             if ($errors) { throw "Invalid embedded PowerShell in ${file}/${delimiter}: $($errors | Out-String)" }
             $payloadCount++
         }

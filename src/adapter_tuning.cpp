@@ -79,7 +79,7 @@ try {
     $name.Text = [string]$a.Name + "`r`n" + [string]$a.InterfaceDescription
     $list = New-Object Windows.Forms.ListBox
     $list.Location = New-Object Drawing.Point(18, 70); $list.Size = New-Object Drawing.Size(285, 268)
-    foreach ($p in $script:props) { $null = $list.Items.Add([string]$p.DisplayName + ' [' + [string]$p.RegistryKeyword + ']') }
+)EDITOR" LR"EDITOR(    foreach ($p in $script:props) { $null = $list.Items.Add([string]$p.DisplayName + ' [' + [string]$p.RegistryKeyword + ']') }
     $current = New-Object Windows.Forms.Label
     $current.Location = New-Object Drawing.Point(321, 70); $current.Size = New-Object Drawing.Size(335, 43)
     $choice = New-Object Windows.Forms.ComboBox
@@ -139,7 +139,7 @@ try {
             if (@($new).Count -ne 1) { throw 'This editor supports single-value properties only.' }
             $enum = @($f.ValidRegistryValues)
             if ($enum.Count -gt 0 -and $null -ne $enum[0]) {
-                if ($enum -cnotcontains $new[0]) { throw 'The driver no longer advertises this value.' }
+)EDITOR" LR"EDITOR(                if ($enum -cnotcontains $new[0]) { throw 'The driver no longer advertises this value.' }
             } else {
                 $n = 0L; $min = 0L; $max = 0L; $step = 0L
                 if (![long]::TryParse($new[0],[ref]$n) -or
