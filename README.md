@@ -1,144 +1,121 @@
 # LinkSteady
 
-Windows x64 tray utility that checks Windows TCP receive auto-tuning and shows local link rates. Install with the **Setup.exe** release asset to add a Start menu shortcut, or extract **Portable.zip** and run `LinkSteady.exe` directly. Select its pulse icon in the Windows notification area or under hidden icons. Select **Check now** for a fresh reading or **Exit LinkSteady** to quit.
+LinkSteady is a small Windows app that stays beside the clock. It helps you check your connection, find problems, adjust supported network settings, and keep selected settings enabled.
 
-Setup installs for the current user in `%LOCALAPPDATA%\Programs\LinkSteady` on x64 Windows 10 or later. Exit any running LinkSteady copy before installing, updating, or uninstalling. Uninstall from Windows **Installed apps**. The uninstaller clears **Start with Windows** when it points to the installed executable. Turn off **Automatically repair TCP auto-tuning**, **Maintain Receive Side Scaling**, and **Maintain Receive Segment Coalescing** from the tray before uninstalling to remove their shared Task Scheduler registrations.
+Your internet speed also depends on your provider, router, signal, and the website you use. Changes can help some connections and workloads more than others.
 
-- **TCP auto-tuning** is the last completed read of the Windows Internet TCP profile. Opening the menu or changing route/interface state prompts a fresh read. Windows manages the receive window automatically when the setting is **Normal**. This is a throughput-related baseline; the app does not measure internet speed or diagnose every possible bottleneck.
-- **IPv4/IPv6 local link** shows the negotiated rates of each family’s lowest metric active default route when it is physical and unambiguous. Actual internet throughput also depends on the ISP, Wi-Fi conditions, VPN, destination, and congestion. Application traffic may use other routes.
-- **Check Connection** identifies the default-route adapters and, after confirmation, checks the IPv4 gateway with one ICMP echo, resolves `www.microsoft.com` through Windows, then sends that host a direct HTTPS HEAD request. Microsoft sees the connecting public IP address. A gateway may ignore pings even when the website replies. An HTTP response confirms reachability to this host over HTTPS. Networks that require a proxy can block the direct check. LinkSteady marks the result stale if Windows reports a route or interface change.
-- **Wi-Fi Details** shows the selected default-route Wi-Fi adapter’s signal, band, channel, and negotiated receive and transmit link rates when Windows and the driver supply them. It requests no location access and performs no scan. On a multi-link connection, the reported channel is separate from the strongest link’s band.
-- **Check Latency** sends up to five IPv4 echo requests each to the current gateway and Cloudflare (`1.1.1.1`) after confirmation. It shows median and range for replies, and counts probes without replies separately from local errors. Cloudflare can see the connection’s public IP address. The public probe is skipped if Windows selects a different adapter. Networks can ignore echo requests even when other traffic works.
-- **Copy Diagnostics** copies the current route and link summary, last-read TCP auto-tuning, and latest connection check. The default choice leaves out addresses and the Wi-Fi name. To include them for one copy, choose **Yes**. A local adapter address may be publicly routable. The Wi-Fi name comes from the connected profile on the selected adapter and requires no location access. The report shows unavailable fields when Windows cannot supply them. Copying diagnostics uses local information and the cached result without running a new connection check.
-- **Measure adapter traffic (5 sec)** displays average receive and transmit Mbps from Windows interface counters, alongside the adapter's reported negotiated link rates. The sample uses a single default-route adapter, preferring IPv4. LinkSteady sends no test traffic. An idle adapter can show zero traffic. The sample is discarded when Windows reports a route or interface change, the counters decrease, or the timing is unsuitable. If change notifications are unavailable, the sample cannot start.
-- **Copy local IP address** copies the Windows-selected source address on the lowest-metric active default route, preferring IPv4 and falling back to IPv6. This lookup is local.
-- **Copy public IP address** asks before contacting [ipify](https://www.ipify.org/) over HTTPS, then copies the single IPv4 or IPv6 address returned for that connection. The service sees the connection's public address. LinkSteady uses a direct request, so a network that requires a proxy may prevent the lookup. The app skips copying if the clipboard changed while it waited.
-- **Restore TCP auto-tuning to Normal** is offered only when the local Internet profile is Disabled and no group policy controls it. Confirm the prompt and Windows UAC to proceed. LinkSteady rechecks the original state immediately before changing it and reports success only after reading back Normal. Other settings and profiles are left alone. If you exit while a repair is pending, Windows may finish the operation independently.
-- **Start with Windows** registers this executable for your account’s next sign-in. Windows Startup Apps can independently suppress a registered item. Turn this setting off before moving or removing the executable, then turn it back on from the new location. If already moved, put it back temporarily to clear the stale entry, or remove the `LinkSteady` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` after confirming it points to your old copy.
-- **Automatically repair TCP auto-tuning** enables the machine-wide `\LinkSteady-AutoRepair` scheduled task after administrator approval. It runs independently of the tray. Windows schedules the first check about one minute after enabling, then every five minutes. The task restores only the Disabled, unmanaged Internet profile. Turn it off from the same menu before removing the app. An in-flight repair may finish after removal. To remove the task if the app is gone, identify `LinkSteady-AutoRepair` in Task Scheduler, verify its description and action, then delete it as administrator.
+## Download and start
 
-The **Network Optimization** submenu provides independent maintenance preferences and manual actions.
+Get the latest release from [GitHub Releases](https://github.com/SeanShaffer88/LinkSteady/releases/latest). Each release has two Windows downloads.
 
-- **Maintain Receive Side Scaling** registers `\LinkSteady-AutoRSS` after administrator approval. Windows checks global RSS in about one minute and every 15 minutes, enabling it only when the provider explicitly reports Disabled. RSS can distribute receive processing across CPU cores on compatible adapters. Benefits depend on hardware and workload.
-- **Maintain Receive Segment Coalescing** independently registers `\LinkSteady-AutoRSC` with the same schedule and disabled-only guard. RSC can improve receive throughput by combining received packets, but it can increase latency. Review that tradeoff before enabling this preference. [Microsoft RSC guidance](https://learn.microsoft.com/en-us/windows-server/networking/technologies/network-subsystem/net-sub-choose-nic)
+- **Installer EXE** installs LinkSteady for your Windows account and adds a Start menu shortcut.
+- **Portable ZIP** lets you extract the files to a folder and run `LinkSteady.exe` directly.
 
-Each maintenance preference starts off. Enabling it creates a machine-wide SYSTEM task with a fixed Windows PowerShell action, no app executable dependency, and a 60-second runtime limit. The tasks make local provider checks and send no probes. Each 15-minute check briefly starts PowerShell and consumes CPU and memory. The tray adds no polling timer. The tasks keep running after the tray exits. Removing one preference stops its future checks and leaves the resulting Windows setting in place. An in-flight check may finish. The other maintenance preference and TCP task have separate lifetimes. Windows must confirm exact task absence before LinkSteady reports removal. [Windows offload schema](https://learn.microsoft.com/en-us/windows/win32/fwp/wmi/nettcpipprov/msft-netoffloadglobalsetting)
+LinkSteady supports 64-bit Windows 10 and Windows 11. The installer uses `%LOCALAPPDATA%\Programs\LinkSteady`. The downloads are unsigned.
 
-- **Enable Receive Side Scaling** asks for administrator approval to enable RSS when Windows reports it disabled. It is a system-wide setting that distributes receive processing across CPU cores on compatible adapters. LinkSteady reports success after Windows confirms the new state. The effect depends on the adapter and workload.
-- **Compare DNS Response Times** compares three fixed public hostnames through Windows-configured DNS, Cloudflare (`1.1.1.1`), and Google (`8.8.8.8`). The feature asks before sending queries and reports the received responses. DNS settings stay unchanged. Both public providers can see the connecting public IP address.
+Open LinkSteady, then select its pulse icon beside the clock. Check the hidden icons if needed. Choose **Exit LinkSteady** to close it. Opening the app again keeps the existing copy running. The icon returns if Windows restarts the taskbar.
 
-- **Adapter Advanced Settings** opens an administrator editor for the selected active physical adapter. It offers supported driver-advertised Energy Efficient Ethernet, interrupt moderation, receive/transmit buffer, speed/duplex, roaming, and preferred-band properties. Review each option's tradeoff and current value before Apply. LinkSteady verifies the configured value without restarting the adapter. Windows or the driver may require a restart before it takes effect. Previous values remain available for restoration while the editor is open.
-- **TCP Options (ECN and Heuristics)** opens an administrator editor for the unmanaged Windows Internet profile. Select ECN or scaling heuristics, choose Enabled or Disabled, and confirm the individual change. LinkSteady revalidates the profile before writing and reads back the configured value. Record the previous value and use the same editor to return to it.
+## Check your connection
 
-The **Windows Bandwidth and Device Settings** submenu opens Windows pages for Delivery Optimization bandwidth, installed-app background permissions, startup apps, Wi-Fi/Ethernet DNS and metered settings, and optional driver updates. Windows determines which controls are available on your edition and for each app or driver.
-
-### Coverage of the supplied Windows suggestions
-
-| Suggestion | LinkSteady support |
+| Menu item | What it does |
 | --- | --- |
-| Receive/transmit buffers, EEE, interrupt moderation | Individual driver-advertised values in Adapter Advanced Settings |
-| Speed and duplex | Driver-advertised choices with a link-compatibility warning |
-| Wi-Fi roaming and preferred band | Supported driver-advertised choices; channel and signal remain in Wi-Fi Details |
-| TCP auto-tuning and RSS | Existing manual repair and optional scheduled maintenance |
-| ECN and scaling heuristics | Explicit Enabled/Disabled controls with revalidation and readback |
-| DNS provider choice | Compare Windows, Cloudflare, and Google, then open Windows DNS settings |
-| DNS cache flush | Existing manual repair; the cache normally accelerates repeated lookups |
-| Metered connection, updates, background/startup apps, drivers | Windows settings shortcuts |
-| NetworkThrottlingIndex preset | Deferred pending workload and multimedia-responsiveness evaluation |
-| Universal Nagle/delayed-ACK registry preset | Deferred; TCP_NODELAY is an application/socket decision and delayed ACK needs environmental validation |
-| Disable QoS Packet Scheduler | Deferred; a general bandwidth improvement is unestablished |
-| Third-party TCP Optimizer | External software is not bundled or invoked |
+| **Check now** | Refreshes the Windows setting that lets downloads adjust to the connection. The menu shows the last reading and the connection rates reported by your adapter. |
+| **Check Connection** | Checks whether your router replies, Windows can find a website by name, and a secure request reaches Microsoft. Results show each step separately. |
+| **Wi-Fi Details** | Shows signal strength, the radio band, channel, and reported send/receive connection rates when your driver provides them. Reading these details requires no location access. |
+| **Check Latency** | Sends up to five small checks each to your router and Cloudflare. Shows the middle, fastest, and slowest reply times, plus missing replies. |
+| **Measure adapter traffic (5 sec)** | Measures how much data passed through your active adapter during five seconds. |
 
-Microsoft documents [driver-advertised values](https://learn.microsoft.com/en-us/powershell/module/netadapter/get-netadapteradvancedproperty), [TCP option properties](https://learn.microsoft.com/en-us/windows/win32/fwp/wmi/nettcpipprov/msft-nettcpsetting), and [TCP_NODELAY](https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-tcp-socket-options). Effects depend on the driver, workload and network. Runtime tests and sign-out were skipped for this beta.
+The reported connection rate describes the link between your PC and network equipment. The five-second sample shows traffic already using that link. Neither reading is an internet speed test. A router can ignore a check while other internet traffic works. LinkSteady asks you to repeat a measurement if Windows reports a connection change during it.
 
-The **Network repairs** submenu provides three manual troubleshooting actions.
+## Copy information for help
 
-- **Flush Windows DNS cache** clears cached Windows resolver answers after your confirmation and administrator approval.
-- **Renew IPv4 DHCP lease** asks Windows to renew the active lease for one connected physical Ethernet or Wi-Fi adapter. LinkSteady displays the adapter name for confirmation and rechecks the adapter and default route before making the renewal request. The connection can briefly drop. If Windows denies the request, reopen LinkSteady as administrator and retry. This action is intended for hosts with exactly one eligible connected IPv4 default-route adapter.
-- **Open Windows proxy settings** opens the Windows page where you can inspect or change your proxy configuration.
+- **Copy local IP address** copies the address Windows uses for your active connection.
+- **Copy public IP address** asks before contacting ipify, then copies the internet address seen by that service.
+- **Copy Diagnostics** copies the current connection summary, the last Windows download-setting reading, and your latest connection check. Choose **No** to leave out IP addresses and your Wi-Fi name. Choose **Yes** to include available addresses and the Wi-Fi name for that copy. An address assigned to your PC can sometimes be visible on the internet.
 
-Rizonesoft's [Complete Internet Repair](https://rizonesoft.com/downloads/complete-internet-repair/) inspired this grouping. LinkSteady uses [Windows DNS cache flushing](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/ipconfig), [Windows IP Helper lease renewal](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-iprenewaddress), and the [Windows proxy settings link](https://learn.microsoft.com/windows/uwp/launch-resume/launch-settings-app).
+Copy Diagnostics uses the latest saved check. Run Check Connection again if you need a fresh result. If another app changes your clipboard during a lookup, LinkSteady leaves that newer content in place.
 
-Startup and all automatic maintenance preferences start off. The startup value and three optional scheduled tasks are the persistent app registrations. Status reads run with normal user privileges. The trusted system Windows PowerShell handles elevated operations. Each scheduled task keeps its fixed maintenance code in its definition and uses no project or executable paths. The public IP lookup runs only after confirmation. A second launch leaves the tray instance in place.
+## Repair a connection
 
-For the TCP and passive offload maintenance payloads, the Task Scheduler last result is `0x0` after verified repair, `0x14` for an expected skip, `0x15` if the settings provider could not be read, or `0x16` if a change could not be verified. The embedded repair code identifies the installed task. Before upgrading to a version with a new task payload, turn the old task off in the current version and re-enable it in the new version.
+These actions ask before making a change. Windows may also ask for administrator approval.
 
-LinkSteady queries Task Scheduler again after you enable or remove a task. It confirms removal only when the exact lookup reports it missing and the root folder listing, including hidden tasks, agrees. The confirmation and result dialogs include the running app version. If the task is still registered or the outcome is unverified, refresh the root **Task Scheduler Library** to inspect the reported task. If the app has already been removed, verify the description and Windows PowerShell action for each app-owned task before deleting it as administrator. The optional task names are `LinkSteady-AutoRepair`, `LinkSteady-AutoRSS`, and `LinkSteady-AutoRSC`.
+- **Restore TCP auto-tuning to Normal** turns Windows' automatic adjustment of how much data it accepts at once back on when it is disabled. LinkSteady checks the setting before and after changing it. Settings controlled by your organization stay under its control.
+- **Flush Windows DNS cache** clears saved website-address lookups when you need Windows to look them up again.
+- **Renew IPv4 DHCP lease** asks your router to renew the address for the active adapter. LinkSteady checks that the adapter still matches your selection. Your connection may drop briefly.
+- **Open Windows proxy settings** opens the Windows page for connections that pass through a work or other network service.
+- **Open Windows network settings** opens Windows' main network page.
 
-To revert a successful repair manually, first turn automatic repair off and verify that the Internet profile is still Normal and unmanaged. Run the following in **Windows PowerShell as Administrator**.
+## Adjust network settings
 
-```powershell
-$row = @(Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetTCPSetting -Filter "SettingName='Internet'")
-if ($row.Count -eq 1 -and $row[0].AutoTuningLevelLocal -eq 3 -and
-    $row[0].AutoTuningLevelGroupPolicy -eq 254 -and $row[0].AutoTuningLevelEffective -eq 0) {
-    Set-CimInstance -InputObject $row[0] -Property @{AutoTuningLevelLocal=[byte]0} -ErrorAction Stop
-    Get-NetTCPSetting -Setting Internet | Select-Object SettingName,AutoTuningLevelLocal
-}
-```
+Open **Network Optimization** in the tray menu.
 
-To return RSS or RSC to Disabled after enabling maintenance, first turn off its matching preference and confirm the task was removed. Then run only the relevant command below in **Windows PowerShell as Administrator**. These commands retain the single-instance and current-state guard.
+**Adapter Advanced Settings** opens an editor for your active network adapter. It offers values supported by the installed driver and asks before applying a change. The editor checks the selected adapter and value again, then reads back the saved setting.
 
-```powershell
-$row = @(Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetOffloadGlobalSetting)
-if ($row.Count -eq 1 -and $row[0].ReceiveSideScaling -is [byte] -and $row[0].ReceiveSideScaling -eq 1) {
-    Set-CimInstance -InputObject $row[0] -Property @{ReceiveSideScaling=[byte]0} -ErrorAction Stop
-}
-```
+| Available option | What to consider |
+| --- | --- |
+| Energy Efficient Ethernet | Saves power when a wired connection is quiet. Turning it off can reduce power-saving delays and increase power use. |
+| Interrupt moderation | Groups incoming work before asking the processor to handle it. Turning it off may reduce delay and increase processor use. |
+| Receive and transmit buffers | Hold incoming and outgoing data briefly. Larger values use more memory and can add waiting time. |
+| Speed and duplex | Choose a supported wired connection mode. Automatic negotiation is the usual choice. Forced settings must match your router or switch. |
+| Roaming | Controls how readily Wi-Fi moves between access points. A low setting can keep a weak connection for longer. |
+| Preferred band | Chooses which Wi-Fi radio band the driver prefers, when the driver offers this setting. Signal and router support still matter. |
 
-```powershell
-$row = @(Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetOffloadGlobalSetting)
-if ($row.Count -eq 1 -and $row[0].ReceiveSegmentCoalescing -is [byte] -and $row[0].ReceiveSegmentCoalescing -eq 1) {
-    Set-CimInstance -InputObject $row[0] -Property @{ReceiveSegmentCoalescing=[byte]0} -ErrorAction Stop
-}
-```
+The editor shows only supported choices. **Restore Opening Value** returns a selected setting to the value it had when you opened that editor. Windows or your driver may need an adapter restart before a saved change takes effect. You choose when to restart it.
 
-The user reported the 0.5.0 tools and sign-in startup verified. The 0.6.0 passive maintenance behavior and the new 0.7.0 adapter/TCP editors, Google DNS comparison, and settings shortcuts have not been runtime verified. Tests and sign-out were skipped for this development build.
+**TCP Options (ECN and Heuristics)** opens two Windows connection controls. ECN lets compatible network equipment signal congestion. Scaling heuristics let Windows adapt its automatic receiving adjustment for compatibility. Choose a control, select Enabled or Disabled, and confirm. LinkSteady checks that your organization does not control the profile and reads back the new value. Record the old value so you can return to it in the same editor.
 
-Build with x64 MSVC tools, the Windows SDK, and PowerShell 7.
+**Enable Receive Side Scaling** lets compatible adapters share incoming network work across processor cores. LinkSteady enables it only when Windows reports it disabled, then confirms the setting.
+
+**Compare DNS Response Times** compares how quickly your current website-address service, Cloudflare, and Google answer the same three public website names. It shows the number of answers and the middle response time. You can then use Windows settings to choose a service.
+
+## Maintain settings automatically
+
+These options start off. Each requires your confirmation and administrator approval.
+
+| Menu option | What Windows maintains | Check schedule |
+| --- | --- | --- |
+| **Automatically repair TCP auto-tuning** | Re-enables automatic receiving adjustment when it is disabled and your organization does not control it. | About one minute after enabling, then every five minutes. |
+| **Maintain Receive Side Scaling** | Re-enables sharing incoming network work across processor cores when Windows reports it disabled. | About one minute after enabling, then every 15 minutes. |
+| **Maintain Receive Segment Coalescing** | Re-enables grouping incoming data to reduce processing work. This can help large downloads but may increase delay. | About one minute after enabling, then every 15 minutes. |
+
+Each option creates its own Windows scheduled task. The checks use local Windows settings and briefly start Windows PowerShell. They keep working after you close LinkSteady. Turning an option off removes its task after Windows confirms removal. The current Windows setting stays in place, and a check already running may finish.
+
+## Manage Windows bandwidth and apps
+
+The **Windows Bandwidth and Device Settings** menu opens the Windows pages for limiting update downloads, managing background and startup apps, choosing DNS and metered-connection settings, and finding optional driver updates. The controls you see depend on your Windows version, apps, and driver.
+
+**Start with Windows** starts the tray app for your account when you sign in. Windows' Startup Apps page can also allow or block it. Turn this option off before moving a portable copy, then turn it back on from the new location.
+
+## Privacy
+
+Connection checks ask before sending requests. Check Connection contacts `www.microsoft.com`. Check Latency contacts Cloudflare at `1.1.1.1`. DNS comparison looks up `www.microsoft.com`, `www.cloudflare.com`, and `www.iana.org` through your configured service, Cloudflare (`1.1.1.1`), and Google (`8.8.8.8`). Public-IP copying contacts `api64.ipify.org`. Those services can see the connecting public IP address; address-lookup services also receive the names being checked.
+
+The Wi-Fi details, local-IP copy, saved diagnostics, and scheduled maintenance use local Windows information. Secure connection checks and public-IP lookups connect directly, so a network that requires a proxy may block them.
+
+## Update, move, or remove
+
+Exit LinkSteady before installing, updating, or uninstalling. Remove an installed copy from Windows **Installed apps**. The uninstaller clears the startup entry when it points to that installed copy.
+
+Before removing a copy, turn off its automatic repair and maintenance options to remove their scheduled tasks. Portable and installed copies share these machine-wide tasks. If the app is already gone, open Task Scheduler as administrator, inspect the description and Windows PowerShell action, and remove the matching LinkSteady task.
+
+The task names are `LinkSteady-AutoRepair`, `LinkSteady-AutoRSS`, and `LinkSteady-AutoRSC`. If a future release changes a task's saved instructions, turn that option off with the old app before enabling it in the new app.
+
+## Release verification
+
+The user verified the new tuning controls. Tests and sign-out were skipped for this 0.7.0 release. The installer’s install, update, and removal behavior was not verified during this release.
+
+## Build from source
+
+You need PowerShell 7, Microsoft's 64-bit C++ build tools, and the Windows SDK. Run this from the source folder.
 
 ```powershell
 pwsh -NoProfile -File ./build.ps1
-Start-Process ./build/LinkSteady.exe -ArgumentList '--check' -Wait -PassThru -RedirectStandardOutput ./build/status.txt |
-    Select-Object ExitCode
-Get-Content ./build/status.txt
 ```
 
-To package an existing x64 build, use Inno Setup 7 and a new output directory. The version must match the built executable.
+The build also creates `build/LinkSteadyCli.exe`, a command-line tool for reading connection and Wi-Fi status as JSON. Its commands are `status --json` and `wifi --json`. It reads local information without sending connection checks or changing settings. The portable ZIP includes the tray app and README. The installer installs the tray app. The command-line tool is available from a source build.
+
+To create the two release downloads, use Inno Setup 7 and a new output folder.
 
 ```powershell
-pwsh -NoProfile -File ./package.ps1 -Version 0.7.0-beta.1 -IsccPath 'C:\Program Files\Inno Setup 7\ISCC.exe' -OutputDirectory ./out/0.7.0-beta.1
+pwsh -NoProfile -File ./package.ps1 -Version 0.7.0 -IsccPath 'C:\Program Files\Inno Setup 7\ISCC.exe' -OutputDirectory ./out/0.7.0
 ```
-
-Run the same build with `-TestIp` to check public response parsing offline.
-Use `-TestTraffic` to build and run the offline traffic fixture. To check the Windows counter reader on a connected PC, run `./build/LinkSteadyTrafficFixture.exe --live`. The live fixture checks the endpoints of the sample. The tray also invalidates samples when it receives Windows network-change notifications.
-
-Use `-TestDiagnostics` to check result formatting, stale results, and clipboard report redaction offline. Run `./build/LinkSteadyDiagnosticsFixture.exe --live` to explicitly perform the gateway, name resolution, and HTTPS probes on this PC. The live fixture prints the redacted result and returns 0 when name resolution and HTTPS both succeed.
-
-Use `--status` in place of `--check` to include the executable version, diagnostic process ID, scheduled-task lookup and listing results, startup registration, and DHCP renewal eligibility. The read-only command returns 2 if it cannot determine TCP, scheduled-task, or startup status. `0x8000000A` means that check did not run. For example, the root listing is unnecessary when the exact lookup finds the task.
-
-The diagnostic returns 0 if the provider furnished a valid tuple, 2 if unavailable, or 64 for unknown arguments. A typical tuple is `local=3 policy=254 effective=0` (Normal, policy unconfigured, local value in effect). The executable is unsigned. The menu window class is `LinkSteady.TrayWindow`, its native tray callback is `WM_APP+1`, and the icon ID is 1.
-
-Windows documents [TCP tuning](https://learn.microsoft.com/en-us/windows-server/networking/technologies/network-subsystem/net-sub-performance-tuning-nics), [TCP profile data](https://learn.microsoft.com/en-us/windows/win32/fwp/wmi/nettcpipprov/msft-nettcpsetting), [taskbar integration](https://learn.microsoft.com/en-us/windows/win32/shell/taskbar), [startup registration](https://learn.microsoft.com/en-us/windows/win32/setupapi/run-and-runonce-registry-keys), and [scheduled task security](https://learn.microsoft.com/en-us/windows/win32/taskschd/security-contexts-for-running-tasks).
-
-## Read network status from the command line
-
-Run `pwsh -File build.ps1 -TestCli` to build the app and check the console tool.
-From the checkout, run:
-
-```powershell
-.\build\LinkSteadyCli.exe status --json
-.\build\LinkSteadyCli.exe wifi --json
-```
-
-Each command prints one JSON object. `status` reads the default routes and TCP
-auto-tuning through Windows. The local tuning levels are 0 (Disabled), 1
-(Highly restricted), 2 (Restricted), 3 (Normal), and 4 (Experimental).
-`wifi` reads the current default-route Wi-Fi adapter if Windows identifies one.
-Missing readings are reported as `null`; they don't mean the connection is down.
-Link speeds are negotiated rates, not a speed test.
-
-These commands do not send probes, read IP addresses or Wi-Fi names, or change
-settings. Ping, DNS and HTTPS checks, public IP, traffic sampling, repairs,
-startup, and scheduled maintenance remain in the tray app. The console tool
-currently builds from source; the installer and portable release still contain
-the tray app only.
