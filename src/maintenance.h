@@ -15,18 +15,21 @@ struct AutoRepairObservation {
 AutoRepairObservation ObserveAutoRepair();
 SettingState ReadAutoRepair();
 
-enum class PassiveOptimization { Rss, Rsc };
+enum class PassiveOptimization { Rss, Rsc, TaskOffload, Ecn };
 AutoRepairObservation ObservePassiveOptimization(PassiveOptimization optimization);
 
 enum class RepairOperation {
     Manual, Enable, Disable, FlushDns, EnableRss,
-    EnableAutoRss, DisableAutoRss, EnableAutoRsc, DisableAutoRsc
+    EnableAutoRss, DisableAutoRss, EnableAutoRsc, DisableAutoRsc,
+    EnableAutoOffload, DisableAutoOffload, EnableAutoEcn, DisableAutoEcn
 };
 constexpr bool VerifiedAutoRepairChange(RepairOperation operation, DWORD helperExit, SettingState observed) {
     const bool enabling = operation == RepairOperation::Enable || operation == RepairOperation::EnableAutoRss ||
-        operation == RepairOperation::EnableAutoRsc;
+        operation == RepairOperation::EnableAutoRsc || operation == RepairOperation::EnableAutoOffload ||
+        operation == RepairOperation::EnableAutoEcn;
     const bool disabling = operation == RepairOperation::Disable || operation == RepairOperation::DisableAutoRss ||
-        operation == RepairOperation::DisableAutoRsc;
+        operation == RepairOperation::DisableAutoRsc || operation == RepairOperation::DisableAutoOffload ||
+        operation == RepairOperation::DisableAutoEcn;
     return helperExit == 0 &&
         ((enabling && observed == SettingState::On) || (disabling && observed == SettingState::Off));
 }

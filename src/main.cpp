@@ -3,6 +3,7 @@
 #include "maintenance.h"
 #include "adapter_tuning.h"
 #include "tcp_tuning.h"
+#include "vpn_advice.h"
 #include "version.h"
 #include <shellapi.h>
 #include <iphlpapi.h>
@@ -25,8 +26,9 @@ constexpr UINT_PTR kTrafficTimer = 1;
 enum Menu : UINT { Check = 1, Restore, Startup, AutoRepair, NetworkSettings, Exit, FlushDns, RenewDhcp, ProxySettings,
                    CopyLocalIp, CopyPublicIp, MeasureTraffic, CheckConnection, CopyDiagnostics,
                    ShowWifi, CheckLatency, CompareDns, EnableRss, MaintainRss, MaintainRsc, AdapterOptions, TcpOptions,
-                   BandwidthSettings, BackgroundSettings, StartupSettings, WifiSettings, EthernetSettings, DriverSettings };
-enum class TrayProbe { None, Wifi, Latency, Dns };
+                   BandwidthSettings, BackgroundSettings, StartupSettings, WifiSettings, EthernetSettings, DriverSettings,
+                   MaintainOffload, MaintainEcn, VpnGeneral, VpnNord, VpnProton, VpnExpress, VpnMullvad, VpnSurfshark };
+enum class TrayProbe { None, Wifi, Latency, Dns, Vpn };
 
 struct State {
     NOTIFYICONDATAW icon{};
@@ -73,6 +75,8 @@ struct TrayProbeLookup {
     WifiDetails wifi;
     LatencyCheck latency;
     std::array<wchar_t, 2048> dns{};
+    std::array<wchar_t, 4096> vpn{};
+    std::atomic<VpnProvider> provider{VpnProvider::General};
 } trayProbe;
 
 bool OperationPending() {
@@ -311,6 +315,11 @@ DWORD WINAPI ReadTrayProbe(void*) {
             dns = CompareDnsResponseTimes();
         } catch (const std::bad_alloc&) {}
     }
+    std::wstring vpn;
+    if (operation == TrayProbe::Vpn) {
+        try { vpn = ReadVpnAdvice(trayProbe.provider.load()); }
+        catch (const std::bad_alloc&) {}
+    }
 
     AcquireSRWLockExclusive(&trayProbe.lock);
     trayProbe.wifi = wifi;
@@ -319,6 +328,11 @@ DWORD WINAPI ReadTrayProbe(void*) {
         const auto report = dns.empty() || dns.size() >= trayProbe.dns.size()
             ? L"LinkSteady could not return the DNS comparison." : dns.c_str();
         wcscpy_s(trayProbe.dns.data(), trayProbe.dns.size(), report);
+    }
+    if (operation == TrayProbe::Vpn) {
+        const auto report = vpn.empty() || vpn.size() >= trayProbe.vpn.size()
+            ? L"LinkSteady could not read the VPN connection advice." : vpn.c_str();
+        wcscpy_s(trayProbe.vpn.data(), trayProbe.vpn.size(), report);
     }
     if (!trayProbe.recipient || !PostMessageW(trayProbe.recipient, kTrayProbeReady, 0, 0))
         trayProbe.pending.store(TrayProbe::None);
@@ -329,20 +343,22 @@ DWORD WINAPI ReadTrayProbe(void*) {
 const wchar_t* TrayProbeTitle(TrayProbe operation) {
     if (operation == TrayProbe::Wifi) return L"Wi-Fi Details";
     if (operation == TrayProbe::Dns) return L"Compare DNS Response Times";
+    if (operation == TrayProbe::Vpn) return L"VPN Connection Advice";
     return L"Check Latency";
 }
 
 void StartTrayProbe(HWND window, TrayProbe operation) {
     if (trayProbe.pending.load() != TrayProbe::None) return;
     const auto title = TrayProbeTitle(operation);
-    if (operation != TrayProbe::Wifi) {
+    if (operation == TrayProbe::Dns || operation == TrayProbe::Latency) {
         const auto prompt = operation == TrayProbe::Dns
             ? std::wstring(L"Compare DNS response times?\n\nLinkSteady will look up www.microsoft.com, "
                 L"www.cloudflare.com, and www.iana.org using Windows-configured DNS, Cloudflare (1.1.1.1), and Google (8.8.8.8). "
                 L"The resolvers receive the lookups. Cloudflare and Google can see the public IP address of this connection.")
             : L"Check latency?\n\nLinkSteady will send up to five IPv4 echo requests each to "
             L"the current gateway, if available, and Cloudflare (" + std::wstring(kLatencyAddress) +
-            L"). Cloudflare can see the public IP address of this connection.";
+            L"). The public check follows the path Windows selects for that destination, including a VPN path when selected. "
+            L"Cloudflare can see the public IP address of this connection.";
         if (MessageBoxW(window, prompt.c_str(), title, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES ||
             !IsWindow(window)) return;
     }
@@ -364,6 +380,8 @@ void ReportTrayProbe(HWND window) {
     const auto wifi = trayProbe.wifi;
     const auto latency = trayProbe.latency;
     const auto dns = trayProbe.dns;
+    const auto vpn = trayProbe.vpn;
+    const auto provider = trayProbe.provider.load();
     ReleaseSRWLockExclusive(&trayProbe.lock);
     if (operation == TrayProbe::None) return;
 
@@ -373,10 +391,17 @@ void ReportTrayProbe(HWND window) {
         return;
     }
     auto report = operation == TrayProbe::Wifi ? DescribeWifiDetails(wifi) :
-        operation == TrayProbe::Dns ? std::wstring(dns.data()) : DescribeLatency(latency);
+        operation == TrayProbe::Dns ? std::wstring(dns.data()) :
+        operation == TrayProbe::Vpn ? std::wstring(vpn.data()) : DescribeLatency(latency);
     if (!state.routes || !state.interfaces)
         report += L"\r\n\r\nWindows network change tracking was unavailable.";
-    Inform(window, report.c_str(), MB_ICONINFORMATION, title);
+    const auto guide = operation == TrayProbe::Vpn ? VpnProviderGuide(provider) : nullptr;
+    if (guide) {
+        report += L"\r\n\r\nOpen the provider's official guide in your browser?";
+        if (MessageBoxW(window, report.c_str(), title, MB_YESNO | MB_ICONINFORMATION | MB_DEFBUTTON2) == IDYES)
+            if (reinterpret_cast<INT_PTR>(ShellExecuteW(window, L"open", guide, nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+                Inform(window, L"Windows could not open the provider guide.", MB_ICONWARNING, title);
+    } else Inform(window, report.c_str(), MB_ICONINFORMATION, title);
 }
 
 void CopyConnectionDiagnostics(HWND window) {
@@ -494,37 +519,51 @@ void ToggleAutoRepair(HWND window) {
         StartOperation(window, enable ? RepairOperation::Enable : RepairOperation::Disable);
 }
 
+struct PassiveChoice {
+    PassiveOptimization feature;
+    const wchar_t* name;
+    const wchar_t* path;
+    const wchar_t* explanation;
+    RepairOperation enable, disable;
+};
+constexpr PassiveChoice kPassiveChoices[]{
+    {PassiveOptimization::Rss, L"Receive Side Scaling", L"\\LinkSteady-AutoRSS",
+     L"RSS shares incoming work across processor cores on compatible adapters. Effects depend on hardware and workload.",
+     RepairOperation::EnableAutoRss, RepairOperation::DisableAutoRss},
+    {PassiveOptimization::Rsc, L"Receive Segment Coalescing", L"\\LinkSteady-AutoRSC",
+     L"RSC groups incoming data to reduce processing work. It can improve large downloads but may increase delay.",
+     RepairOperation::EnableAutoRsc, RepairOperation::DisableAutoRsc},
+    {PassiveOptimization::TaskOffload, L"Hardware Offload", L"\\LinkSteady-AutoOffload",
+     L"Compatible network hardware can handle some processing work. A change may need an adapter or PC restart before taking effect. You choose when to restart. Effects depend on the adapter and VPN driver.",
+     RepairOperation::EnableAutoOffload, RepairOperation::DisableAutoOffload},
+    {PassiveOptimization::Ecn, L"Congestion Signaling (ECN)", L"\\LinkSteady-AutoECN",
+     L"ECN lets compatible equipment signal congestion. Benefits depend on support along the connection, including a VPN path. Settings managed by your organization are skipped.",
+     RepairOperation::EnableAutoEcn, RepairOperation::DisableAutoEcn}
+};
+
 void TogglePassiveOptimization(HWND window, PassiveOptimization feature) {
     if (OperationPending()) return;
+    const PassiveChoice* choice = nullptr;
+    for (const auto& candidate : kPassiveChoices) if (candidate.feature == feature) choice = &candidate;
+    if (!choice) return;
     const auto observed = ObservePassiveOptimization(feature);
     if (observed.state != SettingState::On && observed.state != SettingState::Off &&
         observed.state != SettingState::Disabled) return;
     const bool enable = observed.state == SettingState::Off;
-    const bool rss = feature == PassiveOptimization::Rss;
-    const auto path = rss ? L"\\LinkSteady-AutoRSS" : L"\\LinkSteady-AutoRSC";
     std::wstring message;
     if (enable) {
-        message = rss ? L"Maintain Receive Side Scaling for this PC?\n\n"
-                      : L"Maintain Receive Segment Coalescing for this PC?\n\n";
-        message += rss
-            ? L"RSS can distribute receive processing across CPU cores on compatible adapters. Benefits depend on hardware and workload. "
-            : L"RSC can improve receive throughput by combining packets, but it may increase latency. Benefits depend on hardware and workload. ";
-        message += L"Windows will check the system-wide setting in about one minute and every 15 minutes, "
-            L"and enable it only when it is explicitly disabled. The scheduled task keeps running after LinkSteady exits. "
-            L"Turn this option off before removing the app. Administrator approval is required.";
+        message = std::wstring(L"Maintain ") + choice->name + L" for this PC?\n\n" + choice->explanation +
+            L" Windows checks in about one minute and every 15 minutes, enabling the setting only when it is explicitly disabled. "
+            L"The task keeps running after LinkSteady exits. Turn this option off before removing the app. Administrator approval is required.";
     } else {
-        message = std::wstring(L"Remove ") + path + L" from Task Scheduler?\n\n"
-            L"A check already running may finish. Removing the task stops future maintenance and leaves the configured setting in place. "
+        message = std::wstring(L"Remove ") + choice->path + L" from Task Scheduler?\n\n"
+            L"A check already running may finish. Removing the task stops future maintenance and keeps the current Windows value. "
             L"Administrator approval is required.";
     }
     if (MessageBoxW(window, message.c_str(), kEnrollmentTitle,
                     MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
-    const auto operation = rss
-        ? (enable ? RepairOperation::EnableAutoRss : RepairOperation::DisableAutoRss)
-        : (enable ? RepairOperation::EnableAutoRsc : RepairOperation::DisableAutoRsc);
-    StartOperation(window, operation);
+    StartOperation(window, enable ? choice->enable : choice->disable);
 }
-
 void ToggleStartup(HWND window) {
     const auto current = ReadStartup();
     if ((current != SettingState::On && current != SettingState::Off) || !SetStartup(current == SettingState::Off))
@@ -636,32 +675,28 @@ void FinishRepair(HWND window) {
         }
         return;
     }
-    if (state.repairOperation == RepairOperation::EnableAutoRss ||
-        state.repairOperation == RepairOperation::DisableAutoRss ||
-        state.repairOperation == RepairOperation::EnableAutoRsc ||
-        state.repairOperation == RepairOperation::DisableAutoRsc) {
-        const bool rss = state.repairOperation == RepairOperation::EnableAutoRss ||
-                         state.repairOperation == RepairOperation::DisableAutoRss;
-        const bool enabling = state.repairOperation == RepairOperation::EnableAutoRss ||
-                              state.repairOperation == RepairOperation::EnableAutoRsc;
-        const auto path = rss ? L"\\LinkSteady-AutoRSS" : L"\\LinkSteady-AutoRSC";
-        const auto report = ObservePassiveOptimization(rss ? PassiveOptimization::Rss : PassiveOptimization::Rsc);
+    const PassiveChoice* passive = nullptr;
+    for (const auto& candidate : kPassiveChoices) {
+        if (state.repairOperation == candidate.enable || state.repairOperation == candidate.disable) passive = &candidate;
+    }
+    if (passive) {
+        const bool enabling = state.repairOperation == passive->enable;
+        const auto report = ObservePassiveOptimization(passive->feature);
         if (VerifiedAutoRepairChange(state.repairOperation, code, report.state)) {
             const auto message = enabling
-                ? std::wstring(L"Scheduled ") + (rss ? L"RSS" : L"RSC") + L" maintenance is enabled. Windows will check in about one minute and every 15 minutes."
-                : std::wstring(L"Task Scheduler confirmed that ") + path + L" is gone.";
+                ? std::wstring(L"Scheduled ") + passive->name + L" maintenance is enabled. Windows checks in about one minute and every 15 minutes."
+                : std::wstring(L"Task Scheduler confirmed that ") + passive->path + L" is gone.";
             Inform(window, message.c_str(), MB_ICONINFORMATION, kEnrollmentTitle);
             return;
         }
         wchar_t details[440]{};
-        swprintf_s(details, L"LinkSteady could not verify the requested maintenance change.\n\nTask: %ls\n"
+        swprintf_s(details, L"LinkSteady could not verify the maintenance change.\n\nTask: %ls\n"
                             L"Helper exit: %lu\nExact lookup: 0x%08lX\nRoot enumeration: 0x%08lX",
-                    path, code, static_cast<unsigned long>(report.exactLookup),
+                    passive->path, code, static_cast<unsigned long>(report.exactLookup),
                     static_cast<unsigned long>(report.rootEnumeration));
         Inform(window, details, MB_ICONWARNING, kEnrollmentTitle);
         return;
-    }
-    if (state.repairOperation != RepairOperation::Manual) {
+    }    if (state.repairOperation != RepairOperation::Manual) {
         const auto report = ObserveAutoRepair();
         const auto observed = report.state;
         if (VerifiedAutoRepairChange(state.repairOperation, code, observed)) {
@@ -771,6 +806,10 @@ void ShowMenu(HWND window, POINT at) {
                       L"Maintain Receive Side &Scaling...", OperationPending());
         AppendSetting(optimization, MaintainRsc, ObservePassiveOptimization(PassiveOptimization::Rsc).state,
                       L"Maintain Receive Segment &Coalescing...", OperationPending());
+        AppendSetting(optimization, MaintainOffload, ObservePassiveOptimization(PassiveOptimization::TaskOffload).state,
+                      L"Maintain Hardware &Offload...", OperationPending());
+        AppendSetting(optimization, MaintainEcn, ObservePassiveOptimization(PassiveOptimization::Ecn).state,
+                      L"Maintain Congestion Signaling (&ECN)...", OperationPending());
         AppendMenuW(optimization, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(optimization, MF_STRING | (OperationPending() ? MF_GRAYED : MF_ENABLED),
                     EnableRss, L"Enable &Receive Side Scaling...");
@@ -778,6 +817,15 @@ void ShowMenu(HWND window, POINT at) {
                     probe == TrayProbe::Dns ? L"Comparing DNS Response Times..." : L"Compare &DNS Response Times...");
         if (!AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(optimization), L"Network Optimi&zation"))
             DestroyMenu(optimization);
+    }
+    if (const HMENU vpn = CreatePopupMenu()) {
+        AppendMenuW(vpn, probeFlags, VpnGeneral, L"General VPN Advice");
+        AppendMenuW(vpn, probeFlags, VpnNord, L"NordVPN");
+        AppendMenuW(vpn, probeFlags, VpnProton, L"Proton VPN");
+        AppendMenuW(vpn, probeFlags, VpnExpress, L"ExpressVPN");
+        AppendMenuW(vpn, probeFlags, VpnMullvad, L"Mullvad");
+        AppendMenuW(vpn, probeFlags, VpnSurfshark, L"Surfshark");
+        if (!AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(vpn), L"&VPN Connection Advice")) DestroyMenu(vpn);
     }
     if (const HMENU settings = CreatePopupMenu()) {
         AppendMenuW(settings, MF_STRING, BandwidthSettings, L"Delivery Optimization Bandwidth");
@@ -799,6 +847,15 @@ void ShowMenu(HWND window, POINT at) {
     Shell_NotifyIconW(NIM_SETFOCUS, &state.icon);
     DestroyMenu(menu);
     switch (command) {
+    case VpnGeneral: case VpnNord: case VpnProton: case VpnExpress: case VpnMullvad: case VpnSurfshark:
+        if (trayProbe.pending.load() == TrayProbe::None) {
+            const auto provider = command == VpnNord ? VpnProvider::NordVpn :
+                command == VpnProton ? VpnProvider::ProtonVpn : command == VpnExpress ? VpnProvider::ExpressVpn :
+                command == VpnMullvad ? VpnProvider::Mullvad : command == VpnSurfshark ? VpnProvider::Surfshark : VpnProvider::General;
+            trayProbe.provider.store(provider);
+            StartTrayProbe(window, TrayProbe::Vpn);
+        }
+        break;
     case AdapterOptions: OpenTuningEditor(window, true); break;
     case TcpOptions: OpenTuningEditor(window, false); break;
     case BandwidthSettings: OpenSettings(window, L"ms-settings:delivery-optimization-advanced"); break;
@@ -815,6 +872,8 @@ void ShowMenu(HWND window, POINT at) {
     case EnableRss: EnableReceiveSideScaling(window); break;
     case MaintainRss: TogglePassiveOptimization(window, PassiveOptimization::Rss); break;
     case MaintainRsc: TogglePassiveOptimization(window, PassiveOptimization::Rsc); break;
+    case MaintainOffload: TogglePassiveOptimization(window, PassiveOptimization::TaskOffload); break;
+    case MaintainEcn: TogglePassiveOptimization(window, PassiveOptimization::Ecn); break;
     case CopyDiagnostics: CopyConnectionDiagnostics(window); break;
     case MeasureTraffic: StartTrafficSample(window); break;
     case CopyLocalIp: CopyLocalAddress(window); break;
@@ -956,20 +1015,26 @@ int StatusCommand() {
     const auto task = ObserveAutoRepair();
     const auto autoRss = ObservePassiveOptimization(PassiveOptimization::Rss);
     const auto autoRsc = ObservePassiveOptimization(PassiveOptimization::Rsc);
+    const auto autoOffload = ObservePassiveOptimization(PassiveOptimization::TaskOffload);
+    const auto autoEcn = ObservePassiveOptimization(PassiveOptimization::Ecn);
     const auto startup = ReadStartup();
     const auto dhcp = ReadDhcpTarget();
-    char report[768]{};
+    char report[1536]{};
     const int length = sprintf_s(report,
         "version=" LINKSTEADY_VERSION "\r\npid=%lu\r\n"
         "task=\\LinkSteady-AutoRepair\r\n"
         "taskState=%s\r\nexactLookup=0x%08lX\r\nrootEnumeration=0x%08lX\r\n"
         "autoRssTask=\\LinkSteady-AutoRSS\r\nautoRssState=%s\r\nautoRssExactLookup=0x%08lX\r\nautoRssRootEnumeration=0x%08lX\r\n"
         "autoRscTask=\\LinkSteady-AutoRSC\r\nautoRscState=%s\r\nautoRscExactLookup=0x%08lX\r\nautoRscRootEnumeration=0x%08lX\r\n"
+        "autoOffloadTask=\\LinkSteady-AutoOffload\r\nautoOffloadState=%s\r\nautoOffloadExactLookup=0x%08lX\r\nautoOffloadRootEnumeration=0x%08lX\r\n"
+        "autoEcnTask=\\LinkSteady-AutoECN\r\nautoEcnState=%s\r\nautoEcnExactLookup=0x%08lX\r\nautoEcnRootEnumeration=0x%08lX\r\n"
         "startup=%s\r\nlocal=%d policy=%d effective=%d\r\nipv4DhcpRenewal=%s\r\n",
         GetCurrentProcessId(), task.state == SettingState::Off ? "absent" : SettingName(task.state),
         static_cast<unsigned long>(task.exactLookup), static_cast<unsigned long>(task.rootEnumeration),
         SettingName(autoRss.state), static_cast<unsigned long>(autoRss.exactLookup), static_cast<unsigned long>(autoRss.rootEnumeration),
         SettingName(autoRsc.state), static_cast<unsigned long>(autoRsc.exactLookup), static_cast<unsigned long>(autoRsc.rootEnumeration),
+        SettingName(autoOffload.state), static_cast<unsigned long>(autoOffload.exactLookup), static_cast<unsigned long>(autoOffload.rootEnumeration),
+        SettingName(autoEcn.state), static_cast<unsigned long>(autoEcn.exactLookup), static_cast<unsigned long>(autoEcn.rootEnumeration),
         SettingName(startup), tcp.local, tcp.policy, tcp.effective, dhcp.luid ? "eligible" : "unavailable");
     WriteDiagnostic(report, length);
     return tcp.available() && task.state != SettingState::Unavailable && startup != SettingState::Unavailable ? 0 : 2;

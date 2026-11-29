@@ -35,7 +35,7 @@ try {
         $networkLibraries = @('iphlpapi.lib', 'wbemuuid.lib', 'ole32.lib', 'oleaut32.lib', 'ws2_32.lib',
             'winhttp.lib', 'windowsapp.lib', 'wlanapi.lib')
         & $compiler /nologo /std:c++20 /W4 /WX /O1 /MT /EHsc /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN `
-            "$src\main.cpp" "$src\network.cpp" "$src\maintenance.cpp" "$src\dns_compare.cpp" "$src\adapter_tuning.cpp" "$src\tcp_tuning.cpp" "$build\resources.res" /Fe:LinkSteady.exe /link `
+            "$src\main.cpp" "$src\network.cpp" "$src\maintenance.cpp" "$src\dns_compare.cpp" "$src\adapter_tuning.cpp" "$src\tcp_tuning.cpp" "$src\vpn_advice.cpp" "$build\resources.res" /Fe:LinkSteady.exe /link `
             /SUBSYSTEM:WINDOWS /MACHINE:X64 /MANIFEST:NO /INCREMENTAL:NO /OPT:REF /OPT:ICF `
             user32.lib shell32.lib crypt32.lib taskschd.lib advapi32.lib dnsapi.lib @networkLibraries
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

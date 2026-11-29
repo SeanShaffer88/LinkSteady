@@ -77,6 +77,8 @@ These options start off. Each requires your confirmation and administrator appro
 | **Automatically repair TCP auto-tuning** | Re-enables automatic receiving adjustment when it is disabled and your organization does not control it. | About one minute after enabling, then every five minutes. |
 | **Maintain Receive Side Scaling** | Re-enables sharing incoming network work across processor cores when Windows reports it disabled. | About one minute after enabling, then every 15 minutes. |
 | **Maintain Receive Segment Coalescing** | Re-enables grouping incoming data to reduce processing work. This can help large downloads but may increase delay. | About one minute after enabling, then every 15 minutes. |
+| **Maintain Hardware Offload** | Re-enables letting compatible network hardware handle some work. Effects depend on the adapter and VPN driver; a saved change may need an adapter or PC restart. | About one minute after enabling, then every 15 minutes. |
+| **Maintain Congestion Signaling (ECN)** | Re-enables congestion signals on the Windows Internet profile when your organization does not control it. Benefits depend on support along the connection path, including a VPN. | About one minute after enabling, then every 15 minutes. |
 
 Each option creates its own Windows scheduled task. The checks use local Windows settings and briefly start Windows PowerShell. They keep working after you close LinkSteady. Turning an option off removes its task after Windows confirms removal. The current Windows setting stays in place, and a check already running may finish.
 
@@ -98,11 +100,33 @@ Exit LinkSteady before installing, updating, or uninstalling. Remove an installe
 
 Before removing a copy, turn off its automatic repair and maintenance options to remove their scheduled tasks. Portable and installed copies share these machine-wide tasks. If the app is already gone, open Task Scheduler as administrator, inspect the description and Windows PowerShell action, and remove the matching LinkSteady task.
 
-The task names are `LinkSteady-AutoRepair`, `LinkSteady-AutoRSS`, and `LinkSteady-AutoRSC`. If a future release changes a task's saved instructions, turn that option off with the old app before enabling it in the new app.
+The task names are `LinkSteady-AutoRepair`, `LinkSteady-AutoRSS`, `LinkSteady-AutoRSC`, `LinkSteady-AutoOffload`, and `LinkSteady-AutoECN`. If a future release changes a task's saved instructions, turn that option off with the old app before enabling it in the new app.
+
+After turning off **Maintain Congestion Signaling (ECN)** and confirming task removal, use **TCP Options (ECN and Heuristics)** to return ECN to Disabled if that was your previous choice. Turning maintenance off alone keeps the current value.
+
+After turning off **Maintain Hardware Offload** and confirming task removal, an administrator can return that setting to Disabled with the following Windows PowerShell command. A restart may be needed before the saved change takes effect.
+
+```powershell
+Set-NetOffloadGlobalSetting -TaskOffload Disabled
+```
+
+## VPN connection advice
+
+Open **VPN Connection Advice** and choose General or your provider. LinkSteady reads which network adapter Windows would use for two example destinations, including routes that send only part of your traffic through a VPN. It also shows the packet size limit and the adapter's interface preference. The report sends no connection checks and reads no IP addresses or Wi-Fi names.
+
+Windows routing information alone cannot establish whether a VPN protects every app. Some providers use filtering that this view cannot show. Confirm protection and split-tunnel choices inside the VPN app.
+
+- **NordVPN** explains where to review NordLynx.
+- **Proton VPN** points to WireGuard and VPN Accelerator.
+- **ExpressVPN** explains Automatic/Lightway choices and the split-tunneling restrictions of Lightway Turbo.
+- **Mullvad** suggests nearby servers and checking packet-size changes with support.
+- **Surfshark** points to WireGuard and nearby server choices.
+
+The provider views offer to open official help after you choose Yes. They do not change the provider's configuration. Keep protection features and provider DNS choices managed in the VPN app. Check Latency now uses Windows' selected path to its public destination, including a selected VPN adapter, and stops if that selected adapter changes. DNS comparison explicitly contacts the selected public resolvers and can be blocked by provider rules; it does not change your VPN's DNS settings.
 
 ## Release verification
 
-The user verified the new tuning controls. Tests and sign-out were skipped for this 0.7.0 release. The installer’s install, update, and removal behavior was not verified during this release.
+The user verified the preceding 0.7.0 tuning controls. The new 0.8.0 passive options, VPN advice, and VPN-path latency behavior have not been runtime verified. Tests and sign-out were skipped for this release. The installer’s install, update, and removal behavior was not verified during this release.
 
 ## Build from source
 
@@ -117,5 +141,5 @@ The build also creates `build/LinkSteadyCli.exe`, a command-line tool for readin
 To create the two release downloads, use Inno Setup 7 and a new output folder.
 
 ```powershell
-pwsh -NoProfile -File ./package.ps1 -Version 0.7.0 -IsccPath 'C:\Program Files\Inno Setup 7\ISCC.exe' -OutputDirectory ./out/0.7.0
+pwsh -NoProfile -File ./package.ps1 -Version 0.8.0-beta.1 -IsccPath 'C:\Program Files\Inno Setup 7\ISCC.exe' -OutputDirectory ./out/0.8.0-beta.1
 ```
