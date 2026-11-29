@@ -126,7 +126,7 @@ The provider views offer to open official help after you choose Yes. They do not
 
 ## Release verification
 
-The user verified the preceding 0.7.0 tuning controls. The new 0.8.0 passive options, VPN advice, and VPN-path latency behavior have not been runtime verified. Tests and sign-out were skipped for this release. The installer’s install, update, and removal behavior was not verified during this release.
+The user verified the preceding tuning controls and the new 0.8.0 passive options, VPN advice, and VPN-path latency behavior. Tests and sign-out were skipped for this release at the user’s request. The installer’s install, update, and removal behavior was not verified during this release.
 
 ## Build from source
 
@@ -141,5 +141,5 @@ The build also creates `build/LinkSteadyCli.exe`, a command-line tool for readin
 To create the two release downloads, use Inno Setup 7 and a new output folder.
 
 ```powershell
-pwsh -NoProfile -File ./package.ps1 -Version 0.8.0-beta.1 -IsccPath 'C:\Program Files\Inno Setup 7\ISCC.exe' -OutputDirectory ./out/0.8.0-beta.1
+pwsh -NoProfile -File ./package.ps1 -Version 0.8.0 -IsccPath 'C:\Program Files\Inno Setup 7\ISCC.exe' -OutputDirectory ./out/0.8.0
 ```
