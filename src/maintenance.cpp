@@ -132,6 +132,41 @@ try {
 exit 22
 )OFFLOAD";
 
+constexpr wchar_t kEcnScript[] = LR"ECN(
+$ErrorActionPreference = 'Stop'
+$env:PSModulePath = "$PSHOME\Modules"
+function Read-InternetSettings {
+    CimCmdlets\Get-CimInstance -Namespace 'root/StandardCimv2' -ClassName 'MSFT_NetTCPSetting' -Filter "SettingName='Internet'" -OperationTimeoutSec 10
+}
+try {
+    Microsoft.PowerShell.Core\Import-Module -Name "$PSHOME\Modules\CimCmdlets\CimCmdlets.psd1" -ErrorAction Stop
+    $before = @(Read-InternetSettings)
+    if ($before.Count -ne 1 -or $before[0].EcnCapability -isnot [byte] -or
+        $before[0].EcnCapability -notin @(0,1) -or
+        $before[0].AutoTuningLevelGroupPolicy -isnot [byte] -or
+        $before[0].AutoTuningLevelEffective -isnot [byte] -or
+        $before[0].InstanceID -isnot [string] -or [string]::IsNullOrEmpty($before[0].InstanceID)) { exit 21 }
+    if ($before[0].AutoTuningLevelGroupPolicy -ne 254 -or
+        $before[0].AutoTuningLevelEffective -ne 0 -or $before[0].EcnCapability -eq 1) { exit 20 }
+    $current = @(Read-InternetSettings)
+    if ($current.Count -ne 1 -or $current[0].InstanceID -cne $before[0].InstanceID -or
+        $current[0].EcnCapability -isnot [byte] -or $current[0].EcnCapability -notin @(0,1) -or
+        $current[0].AutoTuningLevelGroupPolicy -isnot [byte] -or
+        $current[0].AutoTuningLevelEffective -isnot [byte]) { exit 21 }
+    if ($current[0].AutoTuningLevelGroupPolicy -ne 254 -or
+        $current[0].AutoTuningLevelEffective -ne 0 -or $current[0].EcnCapability -eq 1) { exit 20 }
+} catch { exit 21 }
+try {
+    $null = CimCmdlets\Set-CimInstance -InputObject $current[0] -Property @{EcnCapability=[byte]1} -OperationTimeoutSec 10
+    $after = @(Read-InternetSettings)
+    if ($after.Count -eq 1 -and $after[0].InstanceID -ceq $before[0].InstanceID -and
+        $after[0].EcnCapability -is [byte] -and $after[0].EcnCapability -eq 1 -and
+        $after[0].AutoTuningLevelGroupPolicy -is [byte] -and $after[0].AutoTuningLevelGroupPolicy -eq 254 -and
+        $after[0].AutoTuningLevelEffective -is [byte] -and $after[0].AutoTuningLevelEffective -eq 0) { exit 0 }
+} catch {}
+exit 22
+)ECN";
+
 constexpr wchar_t kEnrollmentScript[] = LR"ENROLL(
 $ErrorActionPreference = 'Stop'
 $env:PSModulePath = "$PSHOME\Modules"
@@ -230,17 +265,37 @@ TaskDescriptor TcpTask() {
 }
 
 TaskDescriptor OffloadTask(PassiveOptimization optimization) {
-    const bool rss = optimization == PassiveOptimization::Rss;
-    const auto script = std::wstring(rss ? L"$property='ReceiveSideScaling'\n" :
-        L"$property='ReceiveSegmentCoalescing'\n") + kOffloadScript;
+    TaskDescriptor task{};
+    const wchar_t* prefix = nullptr;
+    switch (optimization) {
+    case PassiveOptimization::Rss:
+        task = {L"LinkSteady-AutoRSS", L"\\LinkSteady-AutoRSS",
+            L"LinkSteady automatic maintenance for Windows global Receive Side Scaling.", {}};
+        prefix = L"$property='ReceiveSideScaling'\n";
+        break;
+    case PassiveOptimization::Rsc:
+        task = {L"LinkSteady-AutoRSC", L"\\LinkSteady-AutoRSC",
+            L"LinkSteady automatic maintenance for Windows global Receive Segment Coalescing.", {}};
+        prefix = L"$property='ReceiveSegmentCoalescing'\n";
+        break;
+    case PassiveOptimization::TaskOffload:
+        task = {L"LinkSteady-AutoOffload", L"\\LinkSteady-AutoOffload",
+            L"LinkSteady automatic maintenance for Windows global network task offload.", {}};
+        prefix = L"$property='TaskOffload'\n";
+        break;
+    case PassiveOptimization::Ecn:
+        task = {L"LinkSteady-AutoECN", L"\\LinkSteady-AutoECN",
+            L"LinkSteady automatic maintenance for Windows Internet congestion signaling.", {}};
+        break;
+    default: return task;
+    }
+    const auto script = prefix ? std::wstring(prefix) + kOffloadScript : std::wstring(kEcnScript);
     std::wstring stable;
     for (const wchar_t ch : script) {
         if (ch != L'\r' && ch != L'\0') stable.push_back(ch);
     }
-    return rss ? TaskDescriptor{L"LinkSteady-AutoRSS", L"\\LinkSteady-AutoRSS",
-        L"LinkSteady automatic maintenance for Windows global Receive Side Scaling.", Arguments(stable)} :
-        TaskDescriptor{L"LinkSteady-AutoRSC", L"\\LinkSteady-AutoRSC",
-        L"LinkSteady automatic maintenance for Windows global Receive Segment Coalescing.", Arguments(stable)};
+    task.arguments = Arguments(stable);
+    return task;
 }
 
 std::wstring EnrollmentArguments(const TaskDescriptor& task, bool enable, bool offload) {
@@ -402,7 +457,8 @@ AutoRepairObservation ObserveAutoRepair() {
 }
 
 AutoRepairObservation ObservePassiveOptimization(PassiveOptimization optimization) {
-    return ObserveTask(OffloadTask(optimization));
+    const auto task = OffloadTask(optimization);
+    return task.arguments.empty() ? AutoRepairObservation{} : ObserveTask(task);
 }
 
 SettingState ReadAutoRepair() {
@@ -422,10 +478,23 @@ DWORD LaunchRepairOperation(HWND window, RepairOperation operation, HANDLE& proc
         arguments = Arguments(kEnableRssScript);
         if (arguments.empty()) return ERROR_INVALID_DATA;
     } else if (operation == RepairOperation::EnableAutoRss || operation == RepairOperation::DisableAutoRss ||
-               operation == RepairOperation::EnableAutoRsc || operation == RepairOperation::DisableAutoRsc) {
-        const bool rss = operation == RepairOperation::EnableAutoRss || operation == RepairOperation::DisableAutoRss;
-        const bool enable = operation == RepairOperation::EnableAutoRss || operation == RepairOperation::EnableAutoRsc;
-        const auto task = OffloadTask(rss ? PassiveOptimization::Rss : PassiveOptimization::Rsc);
+               operation == RepairOperation::EnableAutoRsc || operation == RepairOperation::DisableAutoRsc ||
+               operation == RepairOperation::EnableAutoOffload || operation == RepairOperation::DisableAutoOffload ||
+               operation == RepairOperation::EnableAutoEcn || operation == RepairOperation::DisableAutoEcn) {
+        PassiveOptimization feature;
+        bool enable;
+        switch (operation) {
+        case RepairOperation::EnableAutoRss: feature = PassiveOptimization::Rss; enable = true; break;
+        case RepairOperation::DisableAutoRss: feature = PassiveOptimization::Rss; enable = false; break;
+        case RepairOperation::EnableAutoRsc: feature = PassiveOptimization::Rsc; enable = true; break;
+        case RepairOperation::DisableAutoRsc: feature = PassiveOptimization::Rsc; enable = false; break;
+        case RepairOperation::EnableAutoOffload: feature = PassiveOptimization::TaskOffload; enable = true; break;
+        case RepairOperation::DisableAutoOffload: feature = PassiveOptimization::TaskOffload; enable = false; break;
+        case RepairOperation::EnableAutoEcn: feature = PassiveOptimization::Ecn; enable = true; break;
+        case RepairOperation::DisableAutoEcn: feature = PassiveOptimization::Ecn; enable = false; break;
+        default: return ERROR_INVALID_PARAMETER;
+        }
+        const auto task = OffloadTask(feature);
         executable = SystemPowerShell(system);
         arguments = EnrollmentArguments(task, enable, true);
         if (arguments.empty()) return ERROR_INVALID_DATA;

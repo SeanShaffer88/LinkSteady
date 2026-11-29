@@ -753,21 +753,35 @@ LatencyCheck ReadLatency() {
     const auto choice = FindDefaultAdapter(AF_INET, adapter, true, &gateway);
     LatencyCheck check;
     if (choice != RouteChoice::Found) {
-        check.gateway.status = check.publicHost.status = choice == RouteChoice::None ? LatencyStatus::NoRoute :
+        check.gateway.status = choice == RouteChoice::None ? LatencyStatus::NoRoute :
             choice == RouteChoice::Ambiguous ? LatencyStatus::Ambiguous : LatencyStatus::Unavailable;
-        return check;
-    }
-    if (gateway.s_addr) check.gateway = PingSeries(adapter, gateway, false);
+    } else if (gateway.s_addr) check.gateway = PingSeries(adapter, gateway, false);
     else check.gateway.status = LatencyStatus::OnLink;
-    if (InetPtonW(AF_INET, kLatencyAddress, &external) == 1)
-        check.publicHost = PingSeries(adapter, external, true);
+    SOCKADDR_INET destination{};
+    destination.si_family = AF_INET;
+    if (InetPtonW(AF_INET, kLatencyAddress, &external) == 1) {
+        destination.Ipv4.sin_addr = external;
+        DWORD index = 0;
+        const auto routeError = GetBestInterfaceEx(reinterpret_cast<sockaddr*>(&destination), &index);
+        if (routeError == NO_ERROR) {
+            MIB_IF_ROW2 selected{};
+            selected.InterfaceIndex = index;
+            const auto adapterError = GetIfEntry2(&selected);
+            if (adapterError == NO_ERROR && selected.OperStatus == IfOperStatusUp)
+                check.publicHost = PingSeries(selected, external, true);
+            else check.publicHost.localError = adapterError ? adapterError : ERROR_NETWORK_UNREACHABLE;
+        } else {
+            check.publicHost.localError = routeError;
+        }
+    }
     return check;
 }
 
 std::wstring DescribeLatency(const LatencyCheck& check) {
-    return L"IPv4 Gateway\r\n" + DescribeLatencyTarget(check.gateway) + L"\r\n\r\nCloudflare (" +
+    return L"Windows Default IPv4 Gateway\r\n" + DescribeLatencyTarget(check.gateway) + L"\r\n\r\nCloudflare (" +
         kLatencyAddress + L")\r\n" + DescribeLatencyTarget(check.publicHost) +
-        L"\r\n\r\nNetworks can filter or deprioritize echo requests.";
+        L"\r\n\r\nThe public check follows Windows' selected path for this address, including a VPN path where selected. "
+        L"Other apps may follow provider-specific rules. Networks can filter or deprioritize echo requests.";
 }
 
 namespace {
