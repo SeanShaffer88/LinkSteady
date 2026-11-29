@@ -396,69 +396,124 @@ bool SetStartup(bool enabled) {
 }
 
 namespace {
-AutoRepairObservation ObserveTask(const TaskDescriptor& expected) {
-    AutoRepairObservation observed;
+SettingState ReadScheduleState(IRegisteredTask* task, bool passive) {
+    VARIANT_BOOL enabled = VARIANT_FALSE;
+    if (FAILED(task->get_Enabled(&enabled))) return SettingState::Unavailable;
+    if (enabled == VARIANT_FALSE) return SettingState::Disabled;
+    ComPtr<ITaskDefinition> definition;
+    ComPtr<ITaskSettings> settings;
+    ComPtr<ITriggerCollection> triggers;
+    if (FAILED(task->get_Definition(definition.GetAddressOf())) || !definition ||
+        FAILED(definition->get_Settings(settings.GetAddressOf())) || !settings ||
+        FAILED(definition->get_Triggers(triggers.GetAddressOf())) || !triggers) return SettingState::Unavailable;
+    LONG count = 0;
+    if (FAILED(triggers->get_Count(&count))) return SettingState::Unavailable;
+    if (count != 1) return SettingState::Disabled;
+    ComPtr<ITrigger> trigger;
+    ComPtr<IRepetitionPattern> repetition;
+    TASK_TRIGGER_TYPE2 type{};
+    VARIANT_BOOL triggerEnabled = VARIANT_FALSE, settingsEnabled = VARIANT_FALSE;
+    VARIANT_BOOL startWhenAvailable = VARIANT_FALSE, disallowBattery = VARIANT_TRUE,
+        stopBattery = VARIANT_TRUE, idleOnly = VARIANT_TRUE, networkOnly = VARIANT_TRUE,
+        wake = VARIANT_TRUE, demandStart = VARIANT_TRUE, stopAtDurationEnd = VARIANT_TRUE;
+    TASK_INSTANCES_POLICY instances = TASK_INSTANCES_PARALLEL;
+    Bstr start, end, interval, duration, limit;
+    if (FAILED(triggers->get_Item(1, trigger.GetAddressOf())) || !trigger ||
+        FAILED(trigger->get_Type(&type)) || FAILED(trigger->get_Enabled(&triggerEnabled)) ||
+        FAILED(trigger->get_StartBoundary(&start.value)) || FAILED(trigger->get_EndBoundary(&end.value)) ||
+        FAILED(trigger->get_Repetition(repetition.GetAddressOf())) || !repetition ||
+        FAILED(repetition->get_Interval(&interval.value)) || FAILED(repetition->get_Duration(&duration.value)) ||
+        FAILED(repetition->get_StopAtDurationEnd(&stopAtDurationEnd)) ||
+        FAILED(settings->get_Enabled(&settingsEnabled)) || FAILED(settings->get_StartWhenAvailable(&startWhenAvailable)) ||
+        FAILED(settings->get_DisallowStartIfOnBatteries(&disallowBattery)) ||
+        FAILED(settings->get_StopIfGoingOnBatteries(&stopBattery)) ||
+        FAILED(settings->get_RunOnlyIfIdle(&idleOnly)) || FAILED(settings->get_RunOnlyIfNetworkAvailable(&networkOnly)) ||
+        FAILED(settings->get_WakeToRun(&wake)) || FAILED(settings->get_AllowDemandStart(&demandStart)) ||
+        FAILED(settings->get_ExecutionTimeLimit(&limit.value)) || FAILED(settings->get_MultipleInstances(&instances)))
+        return SettingState::Unavailable;
+    const TaskScheduleEvidence evidence{
+        type == TASK_TRIGGER_TIME, triggerEnabled != VARIANT_FALSE, SysStringLen(start.value) != 0,
+        SysStringLen(end.value) == 0, Equal(interval.value, passive ? L"PT15M" : L"PT5M"),
+        SysStringLen(duration.value) == 0, settingsEnabled != VARIANT_FALSE, startWhenAvailable != VARIANT_FALSE,
+        disallowBattery == VARIANT_FALSE && stopBattery == VARIANT_FALSE, idleOnly == VARIANT_FALSE,
+        networkOnly == VARIANT_FALSE, Equal(limit.value, passive ? L"PT60S" : L"PT30S"),
+        instances == TASK_INSTANCES_IGNORE_NEW, wake == VARIANT_FALSE, demandStart == VARIANT_FALSE,
+        stopAtDurationEnd == VARIANT_FALSE};
+    return ExpectedTaskSchedule(evidence) ? SettingState::On : SettingState::Disabled;
+}
+
+TaskSettingsSnapshot ObserveTasks(const std::array<TaskDescriptor, 5>& expected) {
+    TaskSettingsSnapshot snapshot;
     ComApartment apartment;
-    if (FAILED(apartment.result)) return observed;
+    if (FAILED(apartment.result)) return snapshot;
     ComPtr<ITaskService> service;
     const VARIANT empty{};
     if (FAILED(CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER,
                                IID_PPV_ARGS(service.GetAddressOf()))) ||
-        FAILED(service->Connect(empty, empty, empty, empty))) return observed;
+        FAILED(service->Connect(empty, empty, empty, empty))) return snapshot;
     const Bstr root(L"\\");
-    const Bstr exactPath(expected.uri);
-    if (!root.value || !exactPath.value) return observed;
     ComPtr<ITaskFolder> folder;
-    ComPtr<IRegisteredTask> task;
-    if (FAILED(service->GetFolder(root.value, folder.GetAddressOf()))) return observed;
-    observed.exactLookup = folder->GetTask(exactPath.value, task.GetAddressOf());
-    if (observed.exactLookup == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ||
-        observed.exactLookup == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)) {
-        ComPtr<IRegisteredTaskCollection> tasks;
-        observed.rootEnumeration = folder->GetTasks(TASK_ENUM_HIDDEN, tasks.GetAddressOf());
-        if (observed.rootEnumeration != S_OK || !tasks) return observed;
-        LONG count = 0;
-        observed.rootEnumeration = tasks->get_Count(&count);
-        if (observed.rootEnumeration != S_OK || count < 0 || count > 10000) return observed;
-        for (LONG index = 1; index <= count; ++index) {
-            VARIANT item{};
-            item.vt = VT_I4;
-            item.lVal = index;
-            ComPtr<IRegisteredTask> entry;
-            observed.rootEnumeration = tasks->get_Item(item, entry.GetAddressOf());
-            if (observed.rootEnumeration != S_OK || !entry) return observed;
-            Bstr entryPath;
-            observed.rootEnumeration = entry->get_Path(&entryPath.value);
-            if (observed.rootEnumeration != S_OK || !entryPath.value) return observed;
-            // A conflicting observation leaves absence unverified.
-            if (Equal(entryPath.value, expected.uri, true)) {
-                observed.rootEnumeration = HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
-                return observed;
-            }
+    if (!root.value || FAILED(service->GetFolder(root.value, folder.GetAddressOf()))) return snapshot;
+    bool needsEnumeration = false;
+    for (size_t index = 0; index < expected.size(); ++index) {
+        auto& observed = snapshot.tasks[index];
+        const Bstr path(expected[index].uri);
+        if (!path.value || expected[index].arguments.empty()) continue;
+        ComPtr<IRegisteredTask> task;
+        observed.exactLookup = folder->GetTask(path.value, task.GetAddressOf());
+        if (MissingTask(observed.exactLookup)) { needsEnumeration = true; continue; }
+        if (observed.exactLookup != S_OK || !task) continue;
+        switch (ReadTaskOwnership(task.Get(), expected[index])) {
+        case TaskOwnership::Foreign: observed.state = SettingState::Foreign; continue;
+        case TaskOwnership::Unavailable: continue;
+        case TaskOwnership::Owned: break;
         }
-        observed.state = SettingState::Off;
-        return observed;
+        observed.state = ReadScheduleState(task.Get(), wcscmp(expected[index].uri, kTaskUri) != 0);
     }
-    if (observed.exactLookup != S_OK || !task) return observed;
-    switch (ReadTaskOwnership(task.Get(), expected)) {
-    case TaskOwnership::Foreign: observed.state = SettingState::Foreign; return observed;
-    case TaskOwnership::Unavailable: return observed;
-    case TaskOwnership::Owned: break;
+    if (!needsEnumeration) return snapshot;
+    // One complete, bounded hidden-root enumeration proves all missing names.
+    // Any unreadable entry invalidates every absence claim, even earlier ones.
+    ComPtr<IRegisteredTaskCollection> tasks;
+    HRESULT enumeration = folder->GetTasks(TASK_ENUM_HIDDEN, tasks.GetAddressOf());
+    LONG count = 0;
+    std::array<bool, 5> conflicts{};
+    if (enumeration == S_OK && tasks) enumeration = tasks->get_Count(&count);
+    else if (enumeration == S_OK) enumeration = E_UNEXPECTED;
+    if (enumeration == S_OK && (count < 0 || count > 10000)) enumeration = E_BOUNDS;
+    for (LONG index = 1; enumeration == S_OK && index <= count; ++index) {
+        VARIANT item{};
+        item.vt = VT_I4;
+        item.lVal = index;
+        ComPtr<IRegisteredTask> entry;
+        enumeration = tasks->get_Item(item, entry.GetAddressOf());
+        if (enumeration != S_OK || !entry) {
+            if (enumeration == S_OK) enumeration = E_UNEXPECTED;
+            break;
+        }
+        Bstr path;
+        enumeration = entry->get_Path(&path.value);
+        if (enumeration != S_OK || !path.value) {
+            if (enumeration == S_OK) enumeration = E_UNEXPECTED;
+            break;
+        }
+        for (size_t target = 0; target < expected.size(); ++target)
+            if (expected[target].uri && Equal(path.value, expected[target].uri, true)) conflicts[target] = true;
     }
-    VARIANT_BOOL enabled = VARIANT_FALSE;
-    if (FAILED(task->get_Enabled(&enabled))) return observed;
-    observed.state = enabled ? SettingState::On : SettingState::Disabled;
-    return observed;
+    for (size_t index = 0; index < expected.size(); ++index)
+        if (MissingTask(snapshot.tasks[index].exactLookup))
+            snapshot.tasks[index] = ConfirmTaskAbsence(snapshot.tasks[index].exactLookup, enumeration, conflicts[index]);
+    return snapshot;
 }
 }
 
-AutoRepairObservation ObserveAutoRepair() {
-    return ObserveTask(TcpTask());
+TaskSettingsSnapshot ReadTaskSettingsSnapshot() {
+    return ObserveTasks({TcpTask(), OffloadTask(PassiveOptimization::Rss), OffloadTask(PassiveOptimization::Rsc),
+        OffloadTask(PassiveOptimization::TaskOffload), OffloadTask(PassiveOptimization::Ecn)});
 }
-
+AutoRepairObservation ObserveAutoRepair() { return ObserveTasks({TcpTask()}).tasks[0]; }
 AutoRepairObservation ObservePassiveOptimization(PassiveOptimization optimization) {
-    const auto task = OffloadTask(optimization);
-    return task.arguments.empty() ? AutoRepairObservation{} : ObserveTask(task);
+    const auto expected = OffloadTask(optimization);
+    return expected.arguments.empty() ? AutoRepairObservation{} : ObserveTasks({expected}).tasks[0];
 }
 
 SettingState ReadAutoRepair() {

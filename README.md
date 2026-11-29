@@ -15,6 +15,8 @@ LinkSteady supports 64-bit Windows 10 and Windows 11. The installer uses `%LOCAL
 
 Open LinkSteady, then select its pulse icon beside the clock. Check the hidden icons if needed. Choose **Exit LinkSteady** to close it. Opening the app again keeps the existing copy running. The icon returns if Windows restarts the taskbar.
 
+When you exit, the icon closes and new background work stops. Windows reads already running may need to finish before the process fully exits. Wait for that process to finish before opening another copy.
+
 ## Check your connection
 
 | Menu item | What it does |
@@ -82,6 +84,8 @@ These options start off. Each requires your confirmation and administrator appro
 
 Each option creates its own Windows scheduled task. The checks use local Windows settings and briefly start Windows PowerShell. They keep working after you close LinkSteady. Turning an option off removes its task after Windows confirms removal. The current Windows setting stays in place, and a check already running may finish.
 
+The tray reads maintenance status in the background and shows the latest completed result. You may see a checking message at first; reopen the menu for the updated result. A disabled task or an altered schedule is marked as needing attention and can still be removed. Before changing a task, LinkSteady checks it again.
+
 ## Manage Windows bandwidth and apps
 
 The **Windows Bandwidth and Device Settings** menu opens the Windows pages for limiting update downloads, managing background and startup apps, choosing DNS and metered-connection settings, and finding optional driver updates. The controls you see depend on your Windows version, apps, and driver.
@@ -129,6 +133,8 @@ The provider views offer to open official help after you choose Yes. They do not
 The user verified the preceding tuning controls and the new 0.8.0 passive options, VPN advice, and VPN-path latency behavior. Tests and sign-out were skipped for this release at the user’s request. The installer’s install, update, and removal behavior was not verified during this release.
 
 ## Build from source
+
+For development checks, run `pwsh -NoProfile -File ./verify.ps1`. It builds in a temporary folder, runs isolated regression fixtures, and saves logs. Live Windows status checks require `-ReadOnlyHost`; network repairs and sign-out are excluded. See [Verification](https://github.com/SeanShaffer88/LinkSteady/blob/main/docs/verification.md) for options and limits, and the [technical audit](https://github.com/SeanShaffer88/LinkSteady/blob/main/docs/technical-audit.md) for architecture changes and remaining limits.
 
 You need PowerShell 7, Microsoft's 64-bit C++ build tools, and the Windows SDK. Run this from the source folder.
 

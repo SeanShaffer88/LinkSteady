@@ -1,0 +1,32 @@
+name: Build And Offline Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - name: Check Out Source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build And Run Offline Fixtures
+        shell: pwsh
+        run: ./verify.ps1 -ReportDirectory ./runs/ci
+      - name: Preserve Verification Logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64-verification
+          path: runs/ci
+          if-no-files-found: warn
+          retention-days: 7
