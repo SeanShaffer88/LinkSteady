@@ -1,9 +1,14 @@
----
 name: Release
 
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to build and attach to the matching existing release'
+        required: true
+        default: '0.9.0'
 
 permissions:
   contents: write
@@ -18,12 +23,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Resolve Version From Tag
+      - name: Resolve Version
         shell: pwsh
         run: |
-          $version = '${{ github.ref_name }}' -replace '^v', ''
-          if ($version -cnotmatch '^\d+\.\d+\.\d+$') { throw "Tag '${{ github.ref_name }}' is not a v<major>.<minor>.<patch> release tag." }
+          if ('${{ github.ref_type }}' -eq 'tag') { $version = '${{ github.ref_name }}' -replace '^v', '' }
+          else { $version = '${{ inputs.version }}' -replace '^v', '' }
+          if ($version -cnotmatch '^\d+\.\d+\.\d+$') { throw "Version '$version' is not a <major>.<minor>.<patch> release version." }
           "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "RELEASE_TAG=v$version" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Build And Run Offline Fixtures
         shell: pwsh
@@ -37,7 +44,7 @@ jobs:
         shell: pwsh
         run: |
           $installer = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
-          Invoke-WebRequest -Uri 'https://jrsoftware.org/download.php/is.exe' -OutFile $installer
+          Invoke-WebRequest -Uri 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe' -OutFile $installer
           $process = Start-Process -FilePath $installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-' -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "Inno Setup installer exited with code $($process.ExitCode)." }
           $iscc = Join-Path ${env:ProgramFiles} 'Inno Setup 7\ISCC.exe'
@@ -76,7 +83,7 @@ jobs:
           '@
           [IO.File]::WriteAllText((Join-Path $env:RUNNER_TEMP 'release-notes.md'), $notes)
 
-      - name: Create GitHub Release
+      - name: Publish Release Assets
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -86,5 +93,7 @@ jobs:
           $portable = Get-ChildItem -LiteralPath $out -Filter '*-Portable.zip' -File
           if ($setup.Count -ne 1 -or $portable.Count -ne 1) { throw 'Release asset set is not exactly one Setup.exe and one Portable.zip.' }
           $notes = Join-Path $env:RUNNER_TEMP 'release-notes.md'
-          gh release create '${{ github.ref_name }}' $setup.FullName $portable.FullName (Join-Path $out 'SHA256SUMS.txt') --title "LinkSteady ${{ github.ref_name }}" --notes-file $notes
----
+          gh release view $env:RELEASE_TAG *> $null
+          if ($LASTEXITCODE -ne 0) { gh release create $env:RELEASE_TAG --title "LinkSteady $env:RELEASE_TAG" --notes-file $notes }
+          gh release upload $env:RELEASE_TAG $setup.FullName $portable.FullName (Join-Path $out 'SHA256SUMS.txt') --clobber
+          gh release edit $env:RELEASE_TAG --title "LinkSteady $env:RELEASE_TAG" --notes-file $notes
