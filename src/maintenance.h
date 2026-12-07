@@ -82,3 +82,10 @@ std::wstring OptimizerDataDirectory();
 // not reinstall the task on the next sign-in after the user paused it.
 bool OptimizerPaused();
 bool SetOptimizerPaused(bool paused);
+// First run is remembered with a marker file in the data folder, like the
+// pause marker, so first-run defaults never override later tray choices.
+bool FirstRunPending();
+void MarkFirstRunSeen();
+// The installer records its finish-screen startup choice in the data folder;
+// the first run consumes (reads and deletes) it. Returns false when absent.
+bool ConsumeInstallerStartupChoice(bool& enabled);

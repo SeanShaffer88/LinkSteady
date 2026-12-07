@@ -751,10 +751,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int) {
     CheckTcp(window, false);
     SetTimer(window, kWatchdogTimer, kWatchdogIntervalMs, nullptr);
 
-    // Zero configuration: start with Windows is on by default, and the first
-    // run installs the one optimizer task with a single Windows approval
-    // prompt, unless the user paused the optimizer earlier.
-    if (ReadStartup() == SettingState::Off) SetStartup(true);
+    // Zero configuration: on the first run only, start with Windows turns on
+    // (unless the installer recorded the user's finish-screen choice), and
+    // the one optimizer task installs with a single Windows approval prompt,
+    // unless the user paused the optimizer earlier. Later runs never override
+    // the tray's Start with Windows choice.
+    bool installerChoice = true;
+    const bool hasInstallerChoice = ConsumeInstallerStartupChoice(installerChoice);
+    if (FirstRunPending()) {
+        if (hasInstallerChoice) SetStartup(installerChoice);
+        else if (ReadStartup() == SettingState::Off) SetStartup(true);
+        MarkFirstRunSeen();
+    }
     state.optimizer = ObserveOptimizer();
     state.optimizerReady = true;
     UpdateTip();

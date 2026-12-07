@@ -10,7 +10,7 @@ Your internet speed also depends on your provider, router, signal, and the site 
 
 Get the latest release from [GitHub Releases](https://github.com/SeanShaffer88/LinkSteady/releases/latest). Each release has two Windows downloads.
 
-- **Installer EXE** installs LinkSteady for your Windows account and adds a Start menu shortcut.
+- **Installer EXE** installs LinkSteady for your Windows account and adds a Start menu shortcut. If LinkSteady is already running, the installer closes it silently and updates it in place. The last setup screen offers three choices: a desktop shortcut, start at sign-in, and launch now.
 - **Portable ZIP** lets you extract the files to a folder and run `LinkSteady.exe` directly.
 
 LinkSteady supports 64-bit Windows 10 and Windows 11. The installer uses `%LOCALAPPDATA%\Programs\LinkSteady`. The downloads are unsigned.

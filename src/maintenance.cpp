@@ -526,6 +526,43 @@ bool SetOptimizerPaused(bool paused) {
     return OptimizerPaused();
 }
 
+bool FirstRunPending() {
+    const auto directory = OptimizerDataDirectory();
+    if (directory.empty()) return true;
+    const auto marker = directory + L"\\welcomed";
+    const DWORD attributes = GetFileAttributesW(marker.c_str());
+    return attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+void MarkFirstRunSeen() {
+    const auto directory = OptimizerDataDirectory();
+    if (directory.empty()) return;
+    if (!CreateDirectoryW(directory.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return;
+    const HANDLE file = CreateFileW((directory + L"\\welcomed").c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                                    nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+}
+
+bool ConsumeInstallerStartupChoice(bool& enabled) {
+    enabled = true;
+    const auto directory = OptimizerDataDirectory();
+    if (directory.empty()) return false;
+    const auto path = directory + L"\\startup-choice";
+    const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    char buffer[16]{};
+    DWORD read = 0;
+    const bool ok = ReadFile(file, buffer, sizeof(buffer) - 1, &read, nullptr) != FALSE;
+    CloseHandle(file);
+    DeleteFileW(path.c_str());
+    if (!ok || !read) return false;
+    const std::string text(buffer, read);
+    if (text.rfind("off", 0) == 0) { enabled = false; return true; }
+    if (text.rfind("on", 0) == 0) { enabled = true; return true; }
+    return false;
+}
+
 namespace {
 SettingState ReadScheduleState(IRegisteredTask* task) {
     VARIANT_BOOL enabled = VARIANT_FALSE;

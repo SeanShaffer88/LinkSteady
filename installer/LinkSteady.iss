@@ -16,8 +16,7 @@ PrivilegesRequired=lowest
 SetupArchitecture=x64
 ArchitecturesAllowed=x64os
 MinVersion=10.0
-AppMutex=Local\LinkSteady.Portable.Tray
-CloseApplications=no
+CloseApplications=force
 RestartApplications=no
 SetupIconFile=..\src\LinkSteady.ico
 UninstallDisplayIcon={app}\LinkSteady.exe
@@ -88,13 +87,104 @@ begin
     Result := RegDeleteValue(HKCU, RunKey, RunValueName);
 end;
 
+var
+  DesktopShortcutCheck: TNewCheckBox;
+  StartupCheck: TNewCheckBox;
+  LaunchNowCheck: TNewCheckBox;
+
+function InitializeSetup(): Boolean;
+var
+  ResultCode: Integer;
+begin
+  { Silently close a running LinkSteady so an update can replace it in place. }
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM LinkSteady.exe /F', '',
+       SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Result := True;
+end;
+
+procedure InitializeWizard();
+begin
+  DesktopShortcutCheck := TNewCheckBox.Create(WizardForm);
+  with DesktopShortcutCheck do begin
+    Parent := WizardForm.FinishedPage;
+    Left := WizardForm.FinishedLabel.Left;
+    Top := WizardForm.FinishedLabel.Top + WizardForm.FinishedLabel.Height + ScaleY(24);
+    Width := WizardForm.FinishedPage.ClientWidth - Left * 2;
+    Height := ScaleY(20);
+    Caption := 'Create a &desktop shortcut';
+    Checked := False;
+  end;
+  StartupCheck := TNewCheckBox.Create(WizardForm);
+  with StartupCheck do begin
+    Parent := WizardForm.FinishedPage;
+    Left := DesktopShortcutCheck.Left;
+    Top := DesktopShortcutCheck.Top + ScaleY(28);
+    Width := DesktopShortcutCheck.Width;
+    Height := ScaleY(20);
+    Caption := 'Start LinkSteady when I sign in to &Windows';
+    Checked := True;
+  end;
+  LaunchNowCheck := TNewCheckBox.Create(WizardForm);
+  with LaunchNowCheck do begin
+    Parent := WizardForm.FinishedPage;
+    Left := DesktopShortcutCheck.Left;
+    Top := StartupCheck.Top + ScaleY(28);
+    Width := DesktopShortcutCheck.Width;
+    Height := ScaleY(20);
+    Caption := '&Launch LinkSteady now';
+    Checked := True;
+  end;
+end;
+
+procedure ApplyFinishChoices(DesktopShortcut, StartupAtLogin, LaunchNow: Boolean);
+var
+  ResultCode: Integer;
+  ExePath, DataDir, LinkFile: String;
+begin
+  ExePath := ExpandConstant('{app}\LinkSteady.exe');
+  if DesktopShortcut then begin
+    LinkFile := CreateShellLink(ExpandConstant('{userdesktop}\LinkSteady.lnk'),
+      'LinkSteady', ExePath, '', ExpandConstant('{app}'), ExePath, 0, 0);
+  end;
+  if StartupAtLogin then
+    RegWriteStringValue(HKCU, RunKey, RunValueName, '"' + ExePath + '"')
+  else
+    RegDeleteValue(HKCU, RunKey, RunValueName);
+  { Record the choice so the app's first run respects it instead of
+    applying its own start-with-Windows default. }
+  DataDir := ExpandConstant('{app}\data');
+  ForceDirectories(DataDir);
+  if StartupAtLogin then
+    SaveStringToFile(DataDir + '\startup-choice', 'on', False)
+  else
+    SaveStringToFile(DataDir + '\startup-choice', 'off', False);
+  if LaunchNow then
+    Exec(ExePath, '', ExpandConstant('{app}'), SW_SHOWNORMAL, ewNoWait, ResultCode);
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if CurPageID = wpFinished then
+    ApplyFinishChoices(DesktopShortcutCheck.Checked, StartupCheck.Checked,
+                       LaunchNowCheck.Checked);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if (CurStep = ssPostInstall) and WizardSilent() then
+    ApplyFinishChoices(False, True, False);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
-  if CurUninstallStep = usUninstall then
+  if CurUninstallStep = usUninstall then begin
+    DeleteFile(ExpandConstant('{userdesktop}\LinkSteady.lnk'));
     if not RemoveInstalledStartup() then begin
       Log('Could not remove the installed LinkSteady startup entry.');
       SuppressibleMsgBox('Could not remove LinkSteady from startup. Turn off Start with Windows in LinkSteady, exit LinkSteady, and retry uninstall.',
                          mbError, MB_OK, IDOK);
       Abort;
     end;
+  end;
 end;
