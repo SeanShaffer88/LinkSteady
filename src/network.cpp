@@ -223,41 +223,6 @@ bool DisableHttpFeatures(HINTERNET request) {
 
 }
 
-bool ReadTuningAdapter(GUID& guid, std::wstring& alias) {
-    guid = {};
-    alias.clear();
-    MIB_IF_ROW2 adapter{};
-    auto choice = FindDefaultAdapter(AF_INET, adapter, true);
-    if (choice == RouteChoice::None) {
-        adapter = {};
-        choice = FindDefaultAdapter(AF_INET6, adapter, true);
-    }
-    if (choice != RouteChoice::Found || !adapter.InterfaceAndOperStatusFlags.HardwareInterface ||
-        (adapter.Type != IF_TYPE_ETHERNET_CSMACD && adapter.Type != IF_TYPE_IEEE80211)) return false;
-    guid = adapter.InterfaceGuid;
-    alias = adapter.Alias;
-    return true;
-}
-
-std::wstring ParsePublicIpResponse(std::string_view body) {
-    constexpr size_t maxBody = 64;
-    if (body.empty() || body.size() > maxBody) return {};
-    const auto start = body.find_first_not_of(" \t\r\n");
-    const auto end = body.find_last_not_of(" \t\r\n");
-    if (start == std::string_view::npos) return {};
-    const auto value = body.substr(start, end - start + 1);
-    if (value.size() >= INET6_ADDRSTRLEN || value.find_first_not_of("0123456789abcdefABCDEF:.") !=
-        std::string_view::npos) return {};
-    const std::wstring literal(value.begin(), value.end());
-    SOCKADDR_INET address{};
-    address.si_family = AF_INET;
-    if (InetPtonW(AF_INET, literal.c_str(), &address.Ipv4.sin_addr) != 1) {
-        address = {};
-        address.si_family = AF_INET6;
-        if (InetPtonW(AF_INET6, literal.c_str(), &address.Ipv6.sin6_addr) != 1) return {};
-    }
-    return IsUsableIp(address) ? FormatAddress(address) : L"";
-}
 std::wstring DescribeLink(ADDRESS_FAMILY family) {
     const std::wstring prefix = family == AF_INET ? L"IPv4 local link: " : L"IPv6 local link: ";
     MIB_IF_ROW2 best{};
@@ -269,77 +234,6 @@ std::wstring DescribeLink(ADDRESS_FAMILY family) {
     }
     if (!best.InterfaceAndOperStatusFlags.HardwareInterface) return prefix + L"virtual or tunnel route";
     return prefix + Rate(best.ReceiveLinkSpeed) + L" down / " + Rate(best.TransmitLinkSpeed) + L" up";
-}
-
-TrafficReading ReadTraffic() {
-    MIB_IF_ROW2 adapter{};
-    ADDRESS_FAMILY family = AF_INET;
-    auto choice = FindDefaultAdapter(family, adapter, true);
-    if (choice == RouteChoice::None) {
-        family = AF_INET6;
-        choice = FindDefaultAdapter(family, adapter, true);
-    }
-    if (choice != RouteChoice::Found) return {};
-    MIB_IF_ROW2 reading{};
-    reading.InterfaceLuid = adapter.InterfaceLuid;
-    if (GetIfEntry2(&reading) != NO_ERROR || reading.OperStatus != IfOperStatusUp ||
-        reading.InterfaceGuid != adapter.InterfaceGuid) return {};
-    return {family, reading.InterfaceLuid.Value, reading.InterfaceGuid, reading.Alias, GetTickCount64(),
-            reading.InOctets, reading.OutOctets, reading.ReceiveLinkSpeed, reading.TransmitLinkSpeed,
-            reading.InterfaceAndOperStatusFlags.HardwareInterface != 0};
-}
-
-std::wstring DescribeTraffic(const TrafficReading& start, const TrafficReading& end) {
-    if (!start.luid || start.luid != end.luid || start.family != end.family || start.guid != end.guid ||
-        end.tickMs <= start.tickMs || end.receivedBytes < start.receivedBytes || end.sentBytes < start.sentBytes)
-        return {};
-    const auto elapsed = end.tickMs - start.tickMs;
-    // Reject unusually late timer delivery or a sleep that straddled the sample.
-    if (elapsed < kTrafficSampleMs - 100 || elapsed > kTrafficSampleMs + 1000) return {};
-    const auto seconds = static_cast<double>(elapsed) / 1000.0;
-    const auto bitsPerMegabit = 1'000'000.0;
-    const auto rx = static_cast<double>(end.receivedBytes - start.receivedBytes) * 8 / seconds / bitsPerMegabit;
-    const auto tx = static_cast<double>(end.sentBytes - start.sentBytes) * 8 / seconds / bitsPerMegabit;
-    wchar_t rates[160]{};
-    swprintf_s(rates, L"Sample: %.3f seconds\nReceived: %.4g Mbps\nSent: %.4g Mbps", seconds, rx, tx);
-    const auto link = !end.physical ? std::wstring(L"virtual or tunnel adapter")
-        : Rate(end.receiveLink) + L" down / " + Rate(end.transmitLink) + L" up";
-    return (end.alias.empty() ? std::wstring(L"Unnamed adapter") : end.alias) + L" (" +
-        (end.family == AF_INET ? L"IPv4 route" : L"IPv6 route") + L")\n" + rates +
-        L"\nNegotiated link: " + link + L"\n\nMeasures traffic that crossed this adapter during the sample.";
-}
-
-std::wstring ReadLocalIp() {
-    auto ipv4 = ReadLocalIpFor(AF_INET);
-    return ipv4.empty() ? ReadLocalIpFor(AF_INET6) : ipv4;
-}
-
-std::wstring ReadPublicIp() {
-    const HttpHandle session(WinHttpOpen(L"LinkSteady", WINHTTP_ACCESS_TYPE_NO_PROXY,
-        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
-    if (!session.Get() || !WinHttpSetTimeouts(session.Get(), 3000, 3000, 3000, 3000)) return {};
-    const HttpHandle connection(WinHttpConnect(session.Get(), L"api64.ipify.org", INTERNET_DEFAULT_HTTPS_PORT, 0));
-    if (!connection.Get()) return {};
-    const HttpHandle request(WinHttpOpenRequest(connection.Get(), L"GET", L"/", nullptr,
-        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
-    if (!request.Get()) return {};
-    if (!DisableHttpFeatures(request.Get()) ||
-        !WinHttpSendRequest(request.Get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !WinHttpReceiveResponse(request.Get(), nullptr)) return {};
-    DWORD status = 0, size = sizeof(status);
-    if (!WinHttpQueryHeaders(request.Get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-        WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX) || status != HTTP_STATUS_OK) return {};
-
-    char body[65]{};
-    DWORD used = 0;
-    const auto deadline = GetTickCount64() + 3000;
-    while (used < sizeof(body) && GetTickCount64() < deadline) {
-        DWORD received = 0;
-        if (!WinHttpReadData(request.Get(), body + used, static_cast<DWORD>(sizeof(body)) - used, &received)) return {};
-        if (!received) return ParsePublicIpResponse({body, used});
-        used += received;
-    }
-    return {};
 }
 
 namespace {
@@ -553,9 +447,9 @@ std::wstring DescribeConnectionCheck(const ConnectionCheck& check) {
     auto text = DescribeRoute(L"IPv4", check.ipv4) + L"\r\n" + DescribeRoute(L"IPv6", check.ipv6) +
         L"\r\n\r\n" + DescribeProbes(check);
     if (!check.httpStatus && check.nameError)
-        text += L"\r\n\r\nCheck Windows network settings. If DNS is the issue, try Flush Windows DNS Cache.";
+        text += L"\r\n\r\nName resolution and the direct check both failed. LinkSteady will try its automatic repairs.";
     else if (!check.httpStatus)
-        text += L"\r\n\r\nDirect HTTPS may be blocked. Check Windows proxy settings or try the host in your browser.";
+        text += L"\r\n\r\nDirect HTTPS may be blocked by a proxy or firewall. Try the host in your browser.";
     else if (check.gateway == GatewayCheck::NoReply)
         text += L"\r\n\r\nThe website replied. Your gateway may ignore pings.";
     return text;

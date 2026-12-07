@@ -41,7 +41,7 @@ int wmain(int argc, wchar_t** argv) {
     check.httpsError = 12002;
     const auto failed = DescribeConnectionCheck(check);
     if (!Contains(failed, L"Multiple Equal-Cost Routes") || !Contains(failed, L"11001") ||
-        !Contains(failed, L"12002") || !Contains(failed, L"DNS Cache")) return 5;
+        !Contains(failed, L"12002") || !Contains(failed, L"automatic repairs")) return 5;
     check.gateway = GatewayCheck::NoRoute;
     const auto ipv6 = DescribeConnectionCheck(check);
     if (!Contains(ipv6, L"Skipped (No IPv4 Default Route)")) return 6;

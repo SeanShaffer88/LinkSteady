@@ -14,7 +14,7 @@ BEGIN
   BEGIN
     BLOCK "040904B0"
     BEGIN
-      VALUE "FileDescription", "LinkSteady TCP settings monitor"
+      VALUE "FileDescription", "LinkSteady automatic internet optimizer"
       VALUE "FileVersion", LINKSTEADY_VERSION
       VALUE "InternalName", "LinkSteady"
       VALUE "OriginalFilename", "LinkSteady.exe"

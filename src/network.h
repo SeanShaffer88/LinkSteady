@@ -16,10 +16,6 @@ struct TcpStatus {
 TcpStatus ReadTcpStatus();
 std::wstring DescribeTcp(TcpStatus status);
 std::wstring DescribeLink(ADDRESS_FAMILY family);
-std::wstring ReadLocalIp();
-bool ReadTuningAdapter(GUID& adapter, std::wstring& alias);
-std::wstring ReadPublicIp();
-std::wstring ParsePublicIpResponse(std::string_view body);
 
 inline constexpr wchar_t kConnectionCheckHost[] = L"www.microsoft.com";
 enum class DefaultRoute { Unavailable, None, Ambiguous, Found };
@@ -73,22 +69,6 @@ struct LatencyCheck {
 };
 LatencyCheck ReadLatency();
 std::wstring DescribeLatency(const LatencyCheck& sample);
-
-struct TrafficReading {
-    ADDRESS_FAMILY family = AF_UNSPEC;
-    ULONG64 luid = 0;
-    GUID guid{};
-    std::wstring alias;
-    ULONG64 tickMs = 0;
-    ULONG64 receivedBytes = 0;
-    ULONG64 sentBytes = 0;
-    ULONG64 receiveLink = 0;
-    ULONG64 transmitLink = 0;
-    bool physical = false;
-};
-constexpr UINT kTrafficSampleMs = 5000;
-TrafficReading ReadTraffic();
-std::wstring DescribeTraffic(const TrafficReading& start, const TrafficReading& end);
 
 struct DhcpTarget {
     unsigned long long luid = 0;

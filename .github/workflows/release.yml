@@ -1,0 +1,90 @@
+---
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - name: Check Out Source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve Version From Tag
+        shell: pwsh
+        run: |
+          $version = '${{ github.ref_name }}' -replace '^v', ''
+          if ($version -cnotmatch '^\d+\.\d+\.\d+$') { throw "Tag '${{ github.ref_name }}' is not a v<major>.<minor>.<patch> release tag." }
+          "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build And Run Offline Fixtures
+        shell: pwsh
+        run: ./verify.ps1 -ReportDirectory ./runs/release
+
+      - name: Build Release Executable
+        shell: pwsh
+        run: ./build.ps1
+
+      - name: Install Inno Setup 7
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          Invoke-WebRequest -Uri 'https://jrsoftware.org/download.php/is.exe' -OutFile $installer
+          $process = Start-Process -FilePath $installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Inno Setup installer exited with code $($process.ExitCode)." }
+          $iscc = Join-Path ${env:ProgramFiles} 'Inno Setup 7\ISCC.exe'
+          if (-not (Test-Path -LiteralPath $iscc)) { throw "ISCC.exe not found at $iscc after install." }
+          "ISCC_PATH=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Package Release Assets
+        shell: pwsh
+        run: ./package.ps1 -Version $env:RELEASE_VERSION -IsccPath $env:ISCC_PATH -OutputDirectory "./out/$env:RELEASE_VERSION"
+
+      - name: Write Checksums
+        shell: pwsh
+        run: |
+          $out = Join-Path $PWD "out/$env:RELEASE_VERSION"
+          $assets = Get-ChildItem -LiteralPath $out -File | Sort-Object Name
+          if ($assets.Count -ne 2) { throw "Expected exactly the Setup.exe and Portable.zip in $out." }
+          $lines = foreach ($asset in $assets) {
+              $hash = (Get-FileHash -LiteralPath $asset.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash  $($asset.Name)"
+          }
+          [IO.File]::WriteAllLines((Join-Path $out 'SHA256SUMS.txt'), $lines)
+
+      - name: Write Release Notes
+        shell: pwsh
+        run: |
+          $notes = @'
+          LinkSteady 0.9.0 is a zero-config, autonomous internet optimizer. It runs in the tray and needs no configuration.
+
+          On first run it turns on Start with Windows and asks once for administrator approval. That installs one scheduled task, LinkSteady-AutoOptimize, which runs at sign-in and every five minutes and applies and maintains the tweaks on its own: TCP auto-tuning Normal, RSS on, RSC on, Task Offload on, ECN on, TCP heuristics off, TCP timestamps on, Nagle off on the active adapter, network throttling off, SystemResponsiveness set for full network priority, and adapter power-saving features (Energy Efficient Ethernet, Green Ethernet, power saving, interrupt moderation) off where the driver supports them.
+
+          Once a day it times your DNS against Cloudflare and Google and switches only if one is more than 20% faster; your original DNS servers are recorded. If its connection checks keep failing, it repairs on its own: flush DNS, renew DHCP, then re-apply the tweaks.
+
+          The tray menu is only status, a few read-only checks, Copy Diagnostics, one Optimizer On/Paused switch, Start with Windows, and Exit. Pausing the optimizer removes the task and restores your original DNS.
+
+          Downloads are unsigned. Windows runtime is Unverified.
+          '@
+          [IO.File]::WriteAllText((Join-Path $env:RUNNER_TEMP 'release-notes.md'), $notes)
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $out = Join-Path $PWD "out/$env:RELEASE_VERSION"
+          $setup = Get-ChildItem -LiteralPath $out -Filter '*-Setup.exe' -File
+          $portable = Get-ChildItem -LiteralPath $out -Filter '*-Portable.zip' -File
+          if ($setup.Count -ne 1 -or $portable.Count -ne 1) { throw 'Release asset set is not exactly one Setup.exe and one Portable.zip.' }
+          $notes = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          gh release create '${{ github.ref_name }}' $setup.FullName $portable.FullName (Join-Path $out 'SHA256SUMS.txt') --title "LinkSteady ${{ github.ref_name }}" --notes-file $notes
+---

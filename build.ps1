@@ -1,5 +1,5 @@
 #requires -Version 7.0
-param([string]$VcVarsPath, [string]$OutputDirectory, [switch]$TestStartup, [switch]$TestIp, [switch]$TestTraffic, [switch]$TestDiagnostics, [switch]$TestCli, [switch]$TestBackground, [switch]$TestTaskSnapshot)
+param([string]$VcVarsPath, [string]$OutputDirectory, [switch]$TestStartup, [switch]$TestDiagnostics, [switch]$TestBackground, [switch]$TestTaskSnapshot)
 $ErrorActionPreference = 'Stop'
 if (-not $VcVarsPath) {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
@@ -44,40 +44,16 @@ try {
             /c "$src\network.cpp" "/Fo$build\network.obj"
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         & $compiler /nologo /std:c++20 /W4 /WX /O1 /MT /EHsc /guard:cf /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN `
-            "$src\main.cpp" "$src\background_work.cpp" "$build\network.obj" "$src\maintenance.cpp" "$src\dns_compare.cpp" "$src\adapter_tuning.cpp" "$src\tcp_tuning.cpp" "$src\vpn_advice.cpp" "$build\resources.res" /Fe:LinkSteady.exe /link `
+            "$src\main.cpp" "$src\background_work.cpp" "$build\network.obj" "$src\maintenance.cpp" "$build\resources.res" /Fe:LinkSteady.exe /link `
             /SUBSYSTEM:WINDOWS /MACHINE:X64 /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /guard:cf /CETCOMPAT /MANIFEST:NO /INCREMENTAL:NO /OPT:REF /OPT:ICF `
-            user32.lib shell32.lib crypt32.lib taskschd.lib advapi32.lib dnsapi.lib @networkLibraries
+            user32.lib shell32.lib crypt32.lib taskschd.lib advapi32.lib @networkLibraries
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        & $compiler /nologo /std:c++20 /W4 /WX /O1 /MT /EHsc /guard:cf /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN `
-            "$src\cli.cpp" "$build\network.obj" /Fe:LinkSteadyCli.exe /link `
-            /SUBSYSTEM:CONSOLE /MACHINE:X64 /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /guard:cf /CETCOMPAT /INCREMENTAL:NO /OPT:REF /OPT:ICF @networkLibraries
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        if ($TestCli) {
-            & "$PSScriptRoot\tests\Test-LinkSteadyCli.ps1" -ExePath "$build\LinkSteadyCli.exe"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        }
         if ($TestStartup) {
             & $compiler /nologo /std:c++20 /W4 /WX /O1 /MT /EHsc /guard:cf /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN `
                 "$PSScriptRoot\tests\startup-fixture.cpp" "$src\maintenance.cpp" /Fe:LinkSteadyStartupFixture.exe /link `
                 /SUBSYSTEM:CONSOLE /MACHINE:X64 /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /guard:cf /CETCOMPAT /INCREMENTAL:NO user32.lib shell32.lib ole32.lib oleaut32.lib crypt32.lib taskschd.lib advapi32.lib
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & .\LinkSteadyStartupFixture.exe
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        }
-        if ($TestIp) {
-            & $compiler /nologo /std:c++20 /W4 /WX /O1 /MT /EHsc /guard:cf /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN `
-                "$PSScriptRoot\tests\ip-address-fixture.cpp" "$build\network.obj" /Fe:LinkSteadyIpFixture.exe /link `
-                /SUBSYSTEM:CONSOLE /MACHINE:X64 /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /guard:cf /CETCOMPAT /INCREMENTAL:NO @networkLibraries
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            & .\LinkSteadyIpFixture.exe
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        }
-        if ($TestTraffic) {
-            & $compiler /nologo /std:c++20 /W4 /WX /O1 /MT /EHsc /guard:cf /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN `
-                "$PSScriptRoot\tests\traffic-fixture.cpp" "$build\network.obj" /Fe:LinkSteadyTrafficFixture.exe /link `
-                /SUBSYSTEM:CONSOLE /MACHINE:X64 /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /guard:cf /CETCOMPAT /INCREMENTAL:NO @networkLibraries
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            & .\LinkSteadyTrafficFixture.exe
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         }
         if ($TestDiagnostics) {
