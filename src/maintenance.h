@@ -1,29 +1,27 @@
 #pragma once
 #include <windows.h>
 #include <string>
-#include <array>
 
 enum class SettingState { Off, On, Disabled, Foreign, Unavailable };
 
 SettingState ReadStartup();
 bool SetStartup(bool enabled);
 
-struct AutoRepairObservation {
+// Observation of the one unified optimizer task, \LinkSteady-AutoOptimize.
+struct TaskObservation {
     SettingState state = SettingState::Unavailable;
     HRESULT exactLookup = E_PENDING;
     HRESULT rootEnumeration = E_PENDING;
 };
-AutoRepairObservation ObserveAutoRepair();
-SettingState ReadAutoRepair();
+TaskObservation ObserveOptimizer();
 
-enum class PassiveOptimization { Rss, Rsc, TaskOffload, Ecn };
-AutoRepairObservation ObservePassiveOptimization(PassiveOptimization optimization);
-
-
-// Ownership is separate: an owned but altered/disabled schedule stays removable.
+// The unified task runs as SYSTEM at logon and every five minutes, with a
+// 60-second runtime cap. Ownership is checked separately from this schedule
+// shape: an owned but altered or disabled schedule stays removable.
 struct TaskScheduleEvidence {
-    bool singleTimeTrigger = false;
-    bool triggerEnabled = false;
+    bool twoTriggers = false;
+    bool logonTriggerEnabled = false;
+    bool timeTriggerEnabled = false;
     bool startPresent = false;
     bool noEndBoundary = false;
     bool expectedInterval = false;
@@ -40,39 +38,47 @@ struct TaskScheduleEvidence {
     bool noStopAtDurationEnd = false;
 };
 constexpr bool ExpectedTaskSchedule(const TaskScheduleEvidence& value) noexcept {
-    return value.singleTimeTrigger && value.triggerEnabled && value.startPresent && value.noEndBoundary &&
-        value.expectedInterval && value.noRepetitionDuration && value.settingsEnabled && value.startWhenAvailable &&
-        value.batteryAllowed && value.noIdleRequirement && value.noNetworkRequirement && value.boundedRuntime &&
-        value.ignoreOverlappingRuns && value.noWake && value.noDemandStart && value.noStopAtDurationEnd;
+    return value.twoTriggers && value.logonTriggerEnabled && value.timeTriggerEnabled && value.startPresent &&
+        value.noEndBoundary && value.expectedInterval && value.noRepetitionDuration && value.settingsEnabled &&
+        value.startWhenAvailable && value.batteryAllowed && value.noIdleRequirement && value.noNetworkRequirement &&
+        value.boundedRuntime && value.ignoreOverlappingRuns && value.noWake && value.noDemandStart &&
+        value.noStopAtDurationEnd;
 }
-struct TaskSettingsSnapshot {
-    std::array<AutoRepairObservation, 5> tasks{}; // TCP, RSS, RSC, Offload, ECN
-};
-TaskSettingsSnapshot ReadTaskSettingsSnapshot();
 constexpr bool MissingTask(HRESULT result) noexcept {
     return result == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ||
         result == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
 }
-constexpr AutoRepairObservation ConfirmTaskAbsence(HRESULT exact, HRESULT enumeration, bool conflict) noexcept {
+constexpr TaskObservation ConfirmTaskAbsence(HRESULT exact, HRESULT enumeration, bool conflict) noexcept {
     return {MissingTask(exact) && enumeration == S_OK && !conflict ? SettingState::Off : SettingState::Unavailable,
         exact, conflict ? HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS) : enumeration};
 }
 
-enum class RepairOperation {
-    Manual, Enable, Disable, FlushDns, EnableRss,
-    EnableAutoRss, DisableAutoRss, EnableAutoRsc, DisableAutoRsc,
-    EnableAutoOffload, DisableAutoOffload, EnableAutoEcn, DisableAutoEcn
-};
-constexpr bool VerifiedAutoRepairChange(RepairOperation operation, DWORD helperExit, SettingState observed) {
-    const bool enabling = operation == RepairOperation::Enable || operation == RepairOperation::EnableAutoRss ||
-        operation == RepairOperation::EnableAutoRsc || operation == RepairOperation::EnableAutoOffload ||
-        operation == RepairOperation::EnableAutoEcn;
-    const bool disabling = operation == RepairOperation::Disable || operation == RepairOperation::DisableAutoRss ||
-        operation == RepairOperation::DisableAutoRsc || operation == RepairOperation::DisableAutoOffload ||
-        operation == RepairOperation::DisableAutoEcn;
+enum class OptimizerOperation { Install, Remove };
+constexpr bool VerifiedOptimizerChange(OptimizerOperation operation, DWORD helperExit, SettingState observed) {
     return helperExit == 0 &&
-        ((enabling && observed == SettingState::On) || (disabling && observed == SettingState::Off));
+        ((operation == OptimizerOperation::Install && observed == SettingState::On) ||
+         (operation == OptimizerOperation::Remove && observed == SettingState::Off));
 }
 
-// Returns a process handle on launch and a Win32 error on failure.
-DWORD LaunchRepairOperation(HWND window, RepairOperation operation, HANDLE& process);
+// Returns a process handle on launch and a Win32 error on failure. The Remove
+// operation also restores the DNS servers the optimizer recorded before it
+// changed them, then deletes the optimizer state file.
+DWORD LaunchOptimizerOperation(HWND window, OptimizerOperation operation, HANDLE& process);
+
+// Runs the built-in optimizer payload through the fixed system PowerShell and
+// returns its exit code. The scheduled task starts LinkSteady.exe with the
+// --run-optimizer switch, which lands here: the payload is too large to store
+// as a task action argument, so the task runs this executable and this
+// function hands the payload to PowerShell directly.
+int RunOptimizerPayload();
+
+// Asks Task Scheduler to run the installed optimizer task now. Used by the
+// tray watchdog's repair ladder; failure is reported, never hidden.
+bool RunOptimizerTaskNow();
+
+// The per-copy data folder beside the executable: <exe folder>\data.
+std::wstring OptimizerDataDirectory();
+// Pause is remembered with a marker file in the data folder so the tray does
+// not reinstall the task on the next sign-in after the user paused it.
+bool OptimizerPaused();
+bool SetOptimizerPaused(bool paused);

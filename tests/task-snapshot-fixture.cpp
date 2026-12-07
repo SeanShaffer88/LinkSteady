@@ -14,19 +14,18 @@ int main() {
             result.rootEnumeration != (conflict ? HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS) : enumeration)) return 1;
         ++checked;
     }
-    TaskSettingsSnapshot unknown;
-    for (const auto& task : unknown.tasks)
-        if (task.state != SettingState::Unavailable || task.exactLookup != E_PENDING) return 2;
-    for (const auto operation : {RepairOperation::Disable, RepairOperation::DisableAutoRss,
-        RepairOperation::DisableAutoRsc, RepairOperation::DisableAutoOffload, RepairOperation::DisableAutoEcn}) {
-        if (!VerifiedAutoRepairChange(operation, 0, SettingState::Off) ||
-            VerifiedAutoRepairChange(operation, 0, SettingState::Disabled) ||
-            VerifiedAutoRepairChange(operation, 31, SettingState::Off)) return 3;
-    }
-    TaskScheduleEvidence healthy{true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true};
+    const TaskObservation unknown;
+    if (unknown.state != SettingState::Unavailable || unknown.exactLookup != E_PENDING) return 2;
+    if (!VerifiedOptimizerChange(OptimizerOperation::Remove, 0, SettingState::Off) ||
+        VerifiedOptimizerChange(OptimizerOperation::Remove, 0, SettingState::Disabled) ||
+        VerifiedOptimizerChange(OptimizerOperation::Remove, 31, SettingState::Off) ||
+        !VerifiedOptimizerChange(OptimizerOperation::Install, 0, SettingState::On) ||
+        VerifiedOptimizerChange(OptimizerOperation::Install, 0, SettingState::Off)) return 3;
+    TaskScheduleEvidence healthy{true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true};
     if (!ExpectedTaskSchedule(healthy)) return 4;
-    constexpr std::array members{&TaskScheduleEvidence::singleTimeTrigger, &TaskScheduleEvidence::triggerEnabled,
-        &TaskScheduleEvidence::startPresent, &TaskScheduleEvidence::noEndBoundary, &TaskScheduleEvidence::expectedInterval,
+    constexpr std::array members{&TaskScheduleEvidence::twoTriggers, &TaskScheduleEvidence::logonTriggerEnabled,
+        &TaskScheduleEvidence::timeTriggerEnabled, &TaskScheduleEvidence::startPresent,
+        &TaskScheduleEvidence::noEndBoundary, &TaskScheduleEvidence::expectedInterval,
         &TaskScheduleEvidence::noRepetitionDuration, &TaskScheduleEvidence::settingsEnabled,
         &TaskScheduleEvidence::startWhenAvailable, &TaskScheduleEvidence::batteryAllowed,
         &TaskScheduleEvidence::noIdleRequirement, &TaskScheduleEvidence::noNetworkRequirement,
@@ -38,10 +37,6 @@ int main() {
         if (ExpectedTaskSchedule(altered)) return 5;
     }
     if (ExpectedTaskSchedule(TaskScheduleEvidence{})) return 6;
-    for (const auto invalid : {static_cast<PassiveOptimization>(-1), static_cast<PassiveOptimization>(4)}) {
-        const auto result = ObservePassiveOptimization(invalid);
-        if (result.state != SettingState::Unavailable || result.exactLookup != E_PENDING) return 7;
-    }
-    std::printf("PASS: %u missing-task evidence combinations; unknown snapshot, all removal boundaries, 16 altered schedules.\n", checked);
+    std::printf("PASS: %u missing-task evidence combinations; unknown observation, install/remove boundaries, 17 altered schedules.\n", checked);
     return 0;
 }
