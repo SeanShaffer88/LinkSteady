@@ -62,8 +62,8 @@ jobs:
           $assets = Get-ChildItem -LiteralPath $out -File | Sort-Object Name
           if ($assets.Count -ne 2) { throw "Expected exactly the Setup.exe and Portable.zip in $out." }
           $lines = foreach ($asset in $assets) {
-            $hash = (Get-FileHash -LiteralPath $asset.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$hash  $($asset.Name)"
+              $hash = (Get-FileHash -LiteralPath $asset.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash  $($asset.Name)"
           }
           [IO.File]::WriteAllLines((Join-Path $out 'SHA256SUMS.txt'), $lines)
 
