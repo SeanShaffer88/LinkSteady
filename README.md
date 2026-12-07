@@ -17,7 +17,7 @@ LinkSteady supports 64-bit Windows 10 and Windows 11. The installer uses `%LOCAL
 
 ## What happens on first run
 
-LinkSteady turns on **Start with Windows** for your account. Then Windows asks once for administrator approval. Approving installs one scheduled task named `LinkSteady-AutoOptimize`.
+LinkSteady turns on **Start with Windows** for your account, unless you turned that choice off on the installer's last screen — the installer choice is respected, and you can change it later in the tray menu. Then Windows asks once for administrator approval. Approving installs one scheduled task named `LinkSteady-AutoOptimize`.
 
 That task runs as SYSTEM when you sign in, and again every five minutes. Each run takes at most 60 seconds. It applies the tweaks below and puts back any that Windows or another program changed. It keeps working even when the tray app is closed.
 
@@ -90,7 +90,7 @@ Everything else uses local Windows information only.
 
 ## Remove LinkSteady
 
-Pause the optimizer first, so its scheduled task is removed. Then exit LinkSteady and remove the installed copy from Windows **Installed apps**, or delete the portable folder.
+Pause the optimizer first, so its scheduled task is removed. Then remove the installed copy from Windows **Installed apps**, or delete the portable folder. Updating never needs this: running the newer installer closes a running copy on its own and updates it in place.
 
 If the app is already gone, open Task Scheduler as administrator, find `LinkSteady-AutoOptimize`, check that its action runs `LinkSteady.exe --run-optimizer`, and delete it. Older versions used the task names `LinkSteady-AutoRepair`, `LinkSteady-AutoRSS`, `LinkSteady-AutoRSC`, `LinkSteady-AutoOffload`, and `LinkSteady-AutoECN`. Remove those too if they are still there.
 
