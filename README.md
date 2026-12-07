@@ -46,11 +46,9 @@ The task applies and maintains all of these. A setting your organization control
 
 The four adapter tweaks apply only when your driver offers the setting. Only the off value is used, and each change is read back to confirm it saved. An adapter restart or a PC restart may be needed before a saved adapter value takes effect. Windows handles that on its own schedule; LinkSteady never restarts your adapter.
 
-## Automatic DNS check
+## DNS
 
-Once a day at most, the task times how fast your current DNS service, Cloudflare (`1.1.1.1`), and Google (`8.8.8.8`) answer the same three public website names. It uses the middle time for each.
-
-If Cloudflare or Google is more than 20 percent faster than your current service, the task switches your active adapter to the fastest one. It first saves your current DNS servers in a small state file in the `data` folder beside `LinkSteady.exe`. Pausing the optimizer puts those servers back.
+LinkSteady never changes your DNS servers. Automatic DNS switching is off and stays off.
 
 ## Automatic repairs
 
@@ -78,13 +76,13 @@ The menu is short on purpose.
 
 ## Pause and resume
 
-Turn **Optimizer** off in the tray menu and approve the Windows prompt. LinkSteady removes the scheduled task and restores the DNS servers it recorded. The other tweaks stay as they are. A small marker file in the `data` folder remembers the pause, so LinkSteady does not reinstall the task at the next sign-in.
+Turn **Optimizer** off in the tray menu and approve the Windows prompt. LinkSteady removes the scheduled task and puts back any DNS servers an earlier version recorded. The other tweaks stay as they are. A small marker file in the `data` folder remembers the pause, so LinkSteady does not reinstall the task at the next sign-in.
 
 Turn **Optimizer** back on to resume. One approval prompt installs the task again.
 
 ## Privacy
 
-The connection check contacts `www.microsoft.com`. The latency check contacts Cloudflare at `1.1.1.1`. The daily DNS check looks up `www.microsoft.com`, `www.cloudflare.com`, and `www.iana.org` through your current DNS service, Cloudflare, and Google. Those services can see the public IP address of your connection. The DNS services also receive the names being looked up.
+The connection check contacts `www.microsoft.com`. The latency check contacts Cloudflare at `1.1.1.1`. Those services can see the public IP address of your connection.
 
 Everything else uses local Windows information only.
 

@@ -12,7 +12,7 @@ if ($errors) { throw ($errors | Out-String) }
 $boundaries = @{
     'Set-CimInstance' = 1
     'Set-NetAdapterAdvancedProperty' = 1
-    'Set-DnsClientServerAddress' = 1
+    'Set-DnsClientServerAddress' = 0
     'Set-ItemProperty' = 2
 }
 foreach ($name in $boundaries.Keys) {
@@ -22,7 +22,7 @@ foreach ($name in $boundaries.Keys) {
 foreach ($required in @('AutoTuningLevelGroupPolicy', 'Readback failed', 'exit 22',
         'NetworkThrottlingIndex', 'SystemResponsiveness', 'TcpNoDelay', 'TcpAckFrequency',
         'ReceiveSideScaling', 'ReceiveSegmentCoalescing', 'TaskOffload', 'EcnCapability',
-        'ScalingHeuristics', 'Timestamps', '0.8')) {
+        'ScalingHeuristics', 'Timestamps')) {
     if ($scriptText -notmatch [regex]::Escape($required)) { throw "Optimizer payload is missing: $required" }
 }
 [pscustomobject]@{payloadParsed=$true;writeBoundaries=$boundaries} | ConvertTo-Json
