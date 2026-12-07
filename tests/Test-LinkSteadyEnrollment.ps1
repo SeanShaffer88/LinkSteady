@@ -2,8 +2,8 @@
 param([Parameter(Mandatory)][string] $Source)
 $ErrorActionPreference = 'Stop'
 $content = Get-Content -LiteralPath $Source -Raw
-$enrollment = [regex]::Match($content, '(?s)LR"ENROLL\((.*?)\)ENROLL";').Groups[1].Value.Replace("`r", '')
-$optimizer = [regex]::Match($content, '(?s)LR"OPT\((.*?)\)OPT";').Groups[1].Value.Replace("`r", '')
+$enrollment = [regex]::Match($content, '(?s)L?R"ENROLL\((.*?)\)ENROLL";').Groups[1].Value.Replace("`r", '')
+$optimizer = [regex]::Match($content, '(?s)L?R"OPT\((.*?)\)OPT";').Groups[1].Value.Replace("`r", '')
 $tokens = $null
 $errors = $null
 $null = [System.Management.Automation.Language.Parser]::ParseInput($enrollment, [ref]$tokens, [ref]$errors)

@@ -89,7 +89,7 @@ std::wstring StatePathPrefix() {
 // revalidation read immediately before the write, and a readback after it.
 // Settings owned by organization policy are skipped. $statePath is prepended
 // by OptimizerArguments and points at the data folder beside the executable.
-constexpr wchar_t kOptimizeScript[] = LR"OPT(
+constexpr char kOptimizeScript[] = R"OPT(
 $ErrorActionPreference = 'Stop'
 $env:PSModulePath = "$PSHOME\Modules"
 $script:failed = $false
@@ -371,8 +371,8 @@ std::wstring OptimizerArguments() {
     const auto prefix = StatePathPrefix();
     if (prefix.empty()) return {};
     std::wstring script = prefix;
-    for (const wchar_t ch : kOptimizeScript) {
-        if (ch != L'\r' && ch != L'\0') script.push_back(ch);
+    for (const char ch : kOptimizeScript) {
+        if (ch != '\r' && ch != '\0') script.push_back(static_cast<wchar_t>(ch));
     }
     return Arguments(script);
 }

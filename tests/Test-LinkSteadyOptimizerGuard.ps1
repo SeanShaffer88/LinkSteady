@@ -1,7 +1,7 @@
 #requires -Version 7.0
 param([Parameter(Mandatory)][string] $Source)
 $ErrorActionPreference = 'Stop'
-$scriptText = [regex]::Match((Get-Content -LiteralPath $Source -Raw), '(?s)LR"OPT\((.*?)\)OPT";').Groups[1].Value
+$scriptText = [regex]::Match((Get-Content -LiteralPath $Source -Raw), '(?s)L?R"OPT\((.*?)\)OPT";').Groups[1].Value
 if (!$scriptText) { throw 'Embedded optimizer payload not found.' }
 $tokens = $null
 $errors = $null

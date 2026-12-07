@@ -142,7 +142,7 @@ try {
     foreach ($file in $payloads.Keys) {
         $source = Get-Content -LiteralPath (Join-Path $PSScriptRoot "src/$file") -Raw
         foreach ($delimiter in $payloads[$file]) {
-            $literal = 'LR"' + $delimiter + '\(((?:(?!\)' + $delimiter + '"' + ').)*)\)' + $delimiter + '"'
+            $literal = 'L?R"' + $delimiter + '\(((?:(?!\)' + $delimiter + '"' + ').)*)\)' + $delimiter + '"'
             $matches = [regex]::Matches($source, '(?s)' + $literal + ';')
             if ($matches.Count -ne 1) { throw "Expected exactly one $delimiter payload in $file." }
             $scriptText = ($matches | ForEach-Object { $_.Groups[1].Value }) -join ''
