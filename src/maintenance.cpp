@@ -198,65 +198,6 @@ Sect {
         Set-AdapterOff $adapter.Name @('*InterruptModeration')
     }
 }
-Sect {
-    $state = $null
-    if (Test-Path -LiteralPath $statePath) {
-        try { $state = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json } catch { $state = $null }
-    }
-    $now = [DateTime]::UtcNow
-    if ($state -and $state.lastDnsCheckUtc) {
-        $last = [DateTime]::MinValue
-        if ([DateTime]::TryParse([string]$state.lastDnsCheckUtc, [ref]$last) -and ($now - $last).TotalHours -lt 24) { return }
-    }
-    $adapters = Active-Adapters
-    if ($adapters.Count -ne 1) { return }
-    $adapter = $adapters[0]
-    $current = @(DnsClient\Get-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -AddressFamily IPv4 |
-        Select-Object -ExpandProperty ServerAddresses)
-    if ($current.Count -lt 1) { return }
-    function Median-Dns([string]$server) {
-        $times = @()
-        foreach ($hostName in @('www.microsoft.com', 'www.cloudflare.com', 'www.iana.org')) {
-            $watch = [Diagnostics.Stopwatch]::StartNew()
-            try {
-                $answer = DnsClient\Resolve-DnsName -Name $hostName -Server $server -Type A -DnsOnly -NoHostsFile -QuickTimeout -ErrorAction Stop
-                if ($answer) { $times += $watch.Elapsed.TotalMilliseconds }
-            } catch {}
-            $watch.Stop()
-        }
-        if ($times.Count -lt 2) { return $null }
-        $sorted = @($times | Sort-Object)
-        return $sorted[[int](($sorted.Count - 1) / 2)]
-    }
-    $currentMedian = Median-Dns $current[0]
-    $cloud = Median-Dns '1.1.1.1'
-    $google = Median-Dns '8.8.8.8'
-    $best = $null; $bestTime = $null
-    if ($null -ne $cloud -and ($null -eq $bestTime -or $cloud -lt $bestTime)) { $best = '1.1.1.1'; $bestTime = $cloud }
-    if ($null -ne $google -and ($null -eq $bestTime -or $google -lt $bestTime)) { $best = '8.8.8.8'; $bestTime = $google }
-    if ($null -eq $currentMedian -or $null -eq $best) { return }
-    $original = $null; $applied = $null
-    if ($state) { $original = $state.originalDns; $applied = $state.appliedDns }
-    if ($bestTime -lt $currentMedian * 0.8 -and $current -notcontains $best) {
-        if (!$original) { $original = $current }
-        DnsClient\Set-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -ServerAddresses @($best)
-        $saved = @(DnsClient\Get-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -AddressFamily IPv4 |
-            Select-Object -ExpandProperty ServerAddresses)
-        if ($saved -notcontains $best) { throw 'Readback failed.' }
-        $applied = $best
-    }
-    $record = [ordered]@{
-        originalDns = $(if ($original) { @($original) } else { @() })
-        appliedDns = $applied
-        adapterGuid = [string]$adapter.InterfaceGuid
-        lastDnsCheckUtc = $now.ToString('o')
-    }
-    $folder = Split-Path -Parent $statePath
-    if (!(Test-Path -LiteralPath $folder)) { $null = New-Item -ItemType Directory -Path $folder -Force }
-    $temp = "$statePath.tmp"
-    $record | ConvertTo-Json | Set-Content -LiteralPath $temp -Encoding utf8
-    Move-Item -LiteralPath $temp -Destination $statePath -Force
-}
 if ($script:failed) { exit 22 }
 exit 0
 )OPT";
@@ -524,6 +465,43 @@ bool SetOptimizerPaused(bool paused) {
     if (file == INVALID_HANDLE_VALUE) return false;
     CloseHandle(file);
     return OptimizerPaused();
+}
+
+bool FirstRunPending() {
+    const auto directory = OptimizerDataDirectory();
+    if (directory.empty()) return true;
+    const auto marker = directory + L"\\welcomed";
+    const DWORD attributes = GetFileAttributesW(marker.c_str());
+    return attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+void MarkFirstRunSeen() {
+    const auto directory = OptimizerDataDirectory();
+    if (directory.empty()) return;
+    if (!CreateDirectoryW(directory.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return;
+    const HANDLE file = CreateFileW((directory + L"\\welcomed").c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                                    nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+}
+
+bool ConsumeInstallerStartupChoice(bool& enabled) {
+    enabled = true;
+    const auto directory = OptimizerDataDirectory();
+    if (directory.empty()) return false;
+    const auto path = directory + L"\\startup-choice";
+    const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    char buffer[16]{};
+    DWORD read = 0;
+    const bool ok = ReadFile(file, buffer, sizeof(buffer) - 1, &read, nullptr) != FALSE;
+    CloseHandle(file);
+    DeleteFileW(path.c_str());
+    if (!ok || !read) return false;
+    const std::string text(buffer, read);
+    if (text.rfind("off", 0) == 0) { enabled = false; return true; }
+    if (text.rfind("on", 0) == 0) { enabled = true; return true; }
+    return false;
 }
 
 namespace {

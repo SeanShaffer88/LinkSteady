@@ -10,14 +10,14 @@ Your internet speed also depends on your provider, router, signal, and the site 
 
 Get the latest release from [GitHub Releases](https://github.com/SeanShaffer88/LinkSteady/releases/latest). Each release has two Windows downloads.
 
-- **Installer EXE** installs LinkSteady for your Windows account and adds a Start menu shortcut.
+- **Installer EXE** installs LinkSteady for your Windows account and adds a Start menu shortcut. If LinkSteady is already running, the installer closes it silently and updates it in place. The last setup screen offers three choices: a desktop shortcut, start at sign-in, and launch now.
 - **Portable ZIP** lets you extract the files to a folder and run `LinkSteady.exe` directly.
 
 LinkSteady supports 64-bit Windows 10 and Windows 11. The installer uses `%LOCALAPPDATA%\Programs\LinkSteady`. The downloads are unsigned.
 
 ## What happens on first run
 
-LinkSteady turns on **Start with Windows** for your account. Then Windows asks once for administrator approval. Approving installs one scheduled task named `LinkSteady-AutoOptimize`.
+LinkSteady turns on **Start with Windows** for your account, unless you turned that choice off on the installer's last screen — the installer choice is respected, and you can change it later in the tray menu. Then Windows asks once for administrator approval. Approving installs one scheduled task named `LinkSteady-AutoOptimize`.
 
 That task runs as SYSTEM when you sign in, and again every five minutes. Each run takes at most 60 seconds. It applies the tweaks below and puts back any that Windows or another program changed. It keeps working even when the tray app is closed.
 
@@ -46,11 +46,9 @@ The task applies and maintains all of these. A setting your organization control
 
 The four adapter tweaks apply only when your driver offers the setting. Only the off value is used, and each change is read back to confirm it saved. An adapter restart or a PC restart may be needed before a saved adapter value takes effect. Windows handles that on its own schedule; LinkSteady never restarts your adapter.
 
-## Automatic DNS check
+## DNS
 
-Once a day at most, the task times how fast your current DNS service, Cloudflare (`1.1.1.1`), and Google (`8.8.8.8`) answer the same three public website names. It uses the middle time for each.
-
-If Cloudflare or Google is more than 20 percent faster than your current service, the task switches your active adapter to the fastest one. It first saves your current DNS servers in a small state file in the `data` folder beside `LinkSteady.exe`. Pausing the optimizer puts those servers back.
+LinkSteady never changes your DNS servers. Automatic DNS switching is off and stays off.
 
 ## Automatic repairs
 
@@ -78,19 +76,19 @@ The menu is short on purpose.
 
 ## Pause and resume
 
-Turn **Optimizer** off in the tray menu and approve the Windows prompt. LinkSteady removes the scheduled task and restores the DNS servers it recorded. The other tweaks stay as they are. A small marker file in the `data` folder remembers the pause, so LinkSteady does not reinstall the task at the next sign-in.
+Turn **Optimizer** off in the tray menu and approve the Windows prompt. LinkSteady removes the scheduled task and puts back any DNS servers an earlier version recorded. The other tweaks stay as they are. A small marker file in the `data` folder remembers the pause, so LinkSteady does not reinstall the task at the next sign-in.
 
 Turn **Optimizer** back on to resume. One approval prompt installs the task again.
 
 ## Privacy
 
-The connection check contacts `www.microsoft.com`. The latency check contacts Cloudflare at `1.1.1.1`. The daily DNS check looks up `www.microsoft.com`, `www.cloudflare.com`, and `www.iana.org` through your current DNS service, Cloudflare, and Google. Those services can see the public IP address of your connection. The DNS services also receive the names being looked up.
+The connection check contacts `www.microsoft.com`. The latency check contacts Cloudflare at `1.1.1.1`. Those services can see the public IP address of your connection.
 
 Everything else uses local Windows information only.
 
 ## Remove LinkSteady
 
-Pause the optimizer first, so its scheduled task is removed. Then exit LinkSteady and remove the installed copy from Windows **Installed apps**, or delete the portable folder.
+Pause the optimizer first, so its scheduled task is removed. Then remove the installed copy from Windows **Installed apps**, or delete the portable folder. Updating never needs this: running the newer installer closes a running copy on its own and updates it in place.
 
 If the app is already gone, open Task Scheduler as administrator, find `LinkSteady-AutoOptimize`, check that its action runs `LinkSteady.exe --run-optimizer`, and delete it. Older versions used the task names `LinkSteady-AutoRepair`, `LinkSteady-AutoRSS`, `LinkSteady-AutoRSC`, `LinkSteady-AutoOffload`, and `LinkSteady-AutoECN`. Remove those too if they are still there.
 
