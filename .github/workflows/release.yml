@@ -62,25 +62,25 @@ jobs:
           $assets = Get-ChildItem -LiteralPath $out -File | Sort-Object Name
           if ($assets.Count -ne 2) { throw "Expected exactly the Setup.exe and Portable.zip in $out." }
           $lines = foreach ($asset in $assets) {
-              $hash = (Get-FileHash -LiteralPath $asset.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-              "$hash  $($asset.Name)"
+            $hash = (Get-FileHash -LiteralPath $asset.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($asset.Name)"
           }
           [IO.File]::WriteAllLines((Join-Path $out 'SHA256SUMS.txt'), $lines)
 
       - name: Write Release Notes
         shell: pwsh
         run: |
-          $notes = @'
-          LinkSteady 0.9.0 is a zero-config, autonomous internet optimizer. It runs in the tray and needs no configuration.
+          $notes = @"
+          LinkSteady $env:RELEASE_VERSION is a zero-config, autonomous internet optimizer. It runs in the tray and needs no configuration.
 
-          On first run it turns on Start with Windows and asks once for administrator approval. That installs one scheduled task, LinkSteady-AutoOptimize, which runs at sign-in and every five minutes and applies and maintains the tweaks on its own: TCP auto-tuning Normal, RSS on, RSC on, Task Offload on, ECN on, TCP heuristics off, TCP timestamps on, Nagle off on the active adapter, network throttling off, SystemResponsiveness set for full network priority, and adapter power-saving features (Energy Efficient Ethernet, Green Ethernet, power saving, interrupt moderation) off where the driver supports them.
+          On first run it turns on Start with Windows (unless that was turned off in the installer) and asks once for administrator approval. That installs one scheduled task, LinkSteady-AutoOptimize, which runs at sign-in and every five minutes and applies and maintains the tweaks on its own: TCP auto-tuning Normal, RSS on, RSC on, Task Offload on, ECN on, TCP heuristics off, TCP timestamps on, Nagle off on the active adapter, network throttling off, SystemResponsiveness set for full network priority, and adapter power-saving features (Energy Efficient Ethernet, Green Ethernet, power saving, interrupt moderation) off where the driver supports them.
 
-          Once a day it times your DNS against Cloudflare and Google and switches only if one is more than 20% faster; your original DNS servers are recorded. If its connection checks keep failing, it repairs on its own: flush DNS, renew DHCP, then re-apply the tweaks.
+          LinkSteady never changes your DNS servers. If its connection checks keep failing, it repairs on its own: flush the DNS cache, renew DHCP, then re-apply the tweaks.
 
-          The tray menu is only status, a few read-only checks, Copy Diagnostics, one Optimizer On/Paused switch, Start with Windows, and Exit. Pausing the optimizer removes the task and restores your original DNS.
+          The installer silently closes a running LinkSteady and updates it in place. Its last screen offers a desktop shortcut, start at sign-in, and launch now. The tray menu is only status, a few read-only checks, Copy Diagnostics, one Optimizer On/Paused switch, Start with Windows, and Exit. Pausing the optimizer removes the task and puts back any DNS servers an earlier version recorded.
 
           Downloads are unsigned. Windows runtime is Unverified.
-          '@
+          "@
           [IO.File]::WriteAllText((Join-Path $env:RUNNER_TEMP 'release-notes.md'), $notes)
 
       - name: Publish Release Assets
