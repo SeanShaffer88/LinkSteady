@@ -2,14 +2,20 @@
 
 A Windows tray tool that checks connectivity and adjusts selected network settings.
 
+**On this page:** [Start here](#start-here) · [Guide](#help-and-reference)
+
+## Start here
+
 First run may request administrator approval for a recurring Windows task. It can change adapter settings, and performance gains are not guaranteed. See Pause and resume before trying it.
 
 [Download and release notes](https://github.com/SeanShaffer88/LinkSteady/releases/tag/v0.10.0)
 
 The Windows task can keep running after you close the tray app. The connection check contacts Microsoft. Read the pause and removal steps if you want to stop it.
 
+## Help and reference
+
 <details>
-<summary>Full guide and reference</summary>
+<summary>Usage and troubleshooting</summary>
 
 LinkSteady is a small Windows app that lives beside the clock. It sets up and maintains a set of proven Windows network tweaks on its own. It works to keep your download and upload speeds as good as this PC and connection allow.
 
@@ -106,6 +112,11 @@ If the app is already gone, open Task Scheduler as administrator, find `LinkStea
 ## Release verification
 
 Windows CI builds the app and runs the offline test suite for every change. The build on a real Windows PC, the one-time approval prompt, the scheduled task runs, and the repairs have not been verified on a live machine for this release. Windows runtime is Unverified.
+
+</details>
+
+<details>
+<summary>Build, tests and automation</summary>
 
 ## Build from source
 
