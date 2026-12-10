@@ -1,5 +1,16 @@
 # LinkSteady
 
+A Windows tray tool that checks connectivity and adjusts selected network settings.
+
+First run may request administrator approval for a recurring Windows task. It can change adapter settings, and performance gains are not guaranteed. See Pause and resume before trying it.
+
+[Download and release notes](https://github.com/SeanShaffer88/LinkSteady/releases/tag/v0.10.0)
+
+The Windows task can keep running after you close the tray app. The connection check contacts Microsoft. Read the pause and removal steps if you want to stop it.
+
+<details>
+<summary>Full guide and reference</summary>
+
 LinkSteady is a small Windows app that lives beside the clock. It sets up and maintains a set of proven Windows network tweaks on its own. It works to keep your download and upload speeds as good as this PC and connection allow.
 
 There is nothing to configure. You install it, approve one Windows prompt, and it does the rest.
@@ -111,3 +122,5 @@ To create the two release downloads, use Inno Setup 7 and a new output folder.
 ```powershell
 pwsh -NoProfile -File ./package.ps1 -Version 0.9.0 -IsccPath 'C:\Program Files\Inno Setup 7\ISCC.exe' -OutputDirectory ./out/0.9.0
 ```
+
+</details>
